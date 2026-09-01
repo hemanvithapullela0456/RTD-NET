@@ -26,7 +26,7 @@ Resume / compare against existing exp2:
 import os, sys, time, json, logging, argparse
 from pathlib import Path
 from datetime import datetime
-
+import sys
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -41,11 +41,11 @@ from augmentations import (MixupCutMixCollator, LabelSmoothingLoss,
 from PIL import ImageFile
 ImageFile.LOAD_TRUNCATED_IMAGES = True
 
-
+sys.stdout.reconfigure(encoding='utf-8')
 # ─── Model registry ───────────────────────────────────────────────────────────
 
 def build_model(config: str, num_classes: int, base_ch: int,
-                num_heads: int, C: int, dropout: float):
+                num_heads: int, C: int, dropout: float, img_size: int):
     if config == 'baseline':
         from rtdnet_slim import RTDNetClassifier
         return RTDNetClassifier(num_classes=num_classes, base_ch=base_ch,
@@ -74,6 +74,39 @@ def build_model(config: str, num_classes: int, base_ch: int,
         from rtdnet_v5 import RTDNetV5
         return RTDNetV5(num_classes=num_classes, base_ch=base_ch,
                         num_heads=num_heads, C=C, dropout=dropout)
+    elif config == 'exp7':
+        from rtdnet_v7 import RTDNetV7
+
+        h = w = img_size
+
+        # compute /16
+        h16, w16 = h, w
+        for _ in range(4):
+            h16 = (h16 + 1) // 2
+            w16 = (w16 + 1) // 2
+
+        # compute /32
+        h32 = (h16 + 1) // 2
+        w32 = (w16 + 1) // 2
+
+        return RTDNetV7(
+            num_classes=num_classes,
+            base_ch=base_ch,
+            num_heads=num_heads,
+            C=C,
+            dropout=dropout,
+            feat_spatial=(h32, w32),
+            lfg_spatial=(h16, w16)
+        )
+    elif config in ('exp8', 'exp9'):
+        from rtdnet_v8 import RTDNetV8
+        # exp8 keeps exp4's width; exp9 widens to spend the parameters freed by
+        # the restructuring, landing on exp4's 5.0 M budget for a matched-size
+        # comparison. feat_hw lets LiteASPPv2 cap its dilations to the map.
+        return RTDNetV8(num_classes=num_classes,
+                        base_ch=(base_ch if config == 'exp8' else 44),
+                        num_heads=num_heads, C=C, dropout=dropout,
+                        feat_hw=max(1, img_size // 32))
     else:
         raise ValueError(f'Unknown config: {config}')
 
@@ -86,9 +119,13 @@ CONFIG_DESC = {
     'exp4':     'Slim + LiteASPP + RepLEM + ECTBPlus + LateralFusion + TwoScalePool + V3  (arch +4)',
     'exp5': 'Slim + LiteASPP + RepLEM + ECTBPlus + MultiFPN + APH + TwoScalePool (arch +5)',
     'exp6': 'Slim + LiteASPP + RepLEM + ECTBPlus + MultiFPN + APH + TwoScalePool (arch +6)',
+    'exp7': 'RTDNet V7: DualLateralFusion + LightFreqGate + SEChannelAttention + GeMPool (arch +7)',
+    'exp8': 'RTDNet V8 @base32 (~2.7 M): size-aware dilations + DS-ASPP + cheap GeM head',
+    'exp9': 'RTDNet V8 @base44 (~5.1 M): same, widened to the exp4 budget',
 }
 
-ALL_CONFIGS = ['baseline', 'exp1', 'exp2', 'exp3', 'exp4', 'exp5', 'exp6']
+ALL_CONFIGS = ['baseline', 'exp1', 'exp2', 'exp3', 'exp4', 'exp5', 'exp6',
+               'exp7', 'exp8', 'exp9']
 
 
 # ─── Data loading ─────────────────────────────────────────────────────────────
@@ -143,8 +180,8 @@ def setup_logger(save_dir: Path) -> logging.Logger:
     logger.setLevel(logging.INFO)
     logger.handlers = []
     fmt = logging.Formatter('%(asctime)s  %(message)s')
-    for h in [logging.FileHandler(save_dir / 'training.log'),
-              logging.StreamHandler(sys.stdout)]:
+    for h in [logging.FileHandler(save_dir / 'training.log', encoding='utf-8'),
+              logging.StreamHandler(open(sys.stdout.fileno(), mode='w', encoding='utf-8', buffering=1))]:
         h.setFormatter(fmt)
         logger.addHandler(h)
     logger.propagate = False
@@ -159,6 +196,44 @@ class AverageMeter:
         self.avg  = self.sum / self.count
 
 
+class EMA:
+    def __init__(self, model: nn.Module, decay: float = 0.999):
+        self.model = model
+        self.decay = decay
+        self.shadow = {k: v.detach().clone().float()
+                       for k, v in model.state_dict().items()}
+        self.backup = {}
+
+    @torch.no_grad()
+    def update(self):
+        for k, v in self.model.state_dict().items():
+            self.shadow[k].mul_(self.decay).add_(v.detach().float(),
+                                                 alpha=1.0 - self.decay)
+
+    def apply_shadow(self):
+        self.backup = {k: v.detach().clone()
+                       for k, v in self.model.state_dict().items()}
+        device = next(self.model.parameters()).device
+        self.model.load_state_dict({k: v.to(device)
+                                    for k, v in self.shadow.items()})
+
+    def restore(self):
+        self.model.load_state_dict(self.backup)
+        self.backup = {}
+
+    def state_dict(self):
+        return {'shadow': self.shadow, 'decay': self.decay}
+
+
+@torch.no_grad()
+def tta_predict(model, x):
+    logits = model(x)
+    logits += model(x.flip(-1))
+    logits += model(x.flip(-2))
+    logits += model(x.flip(-1).flip(-2))
+    return logits * 0.25
+
+
 def topk_acc(output, target, topk=(1,)):
     if target.dim() == 2:
         target = target.argmax(dim=1)
@@ -170,7 +245,7 @@ def topk_acc(output, target, topk=(1,)):
 
 
 def train_epoch(model, loader, criterion, optimizer, scaler,
-                device, logger, ep, log_every=20):
+                ema, device, logger, ep, log_every=20):
     model.train()
     lm, am = AverageMeter(), AverageMeter()
     for step, (imgs, labels) in enumerate(loader):
@@ -192,6 +267,9 @@ def train_epoch(model, loader, criterion, optimizer, scaler,
             nn.utils.clip_grad_norm_(model.parameters(), 10.)
             optimizer.step()
 
+        if ema is not None:
+            ema.update()
+
         with torch.no_grad():
             acc1, = topk_acc(logits, labels, topk=(1,))
         lm.update(loss.item(), imgs.size(0))
@@ -204,13 +282,13 @@ def train_epoch(model, loader, criterion, optimizer, scaler,
 
 
 @torch.no_grad()
-def validate(model, loader, criterion, device):
+def validate(model, loader, criterion, device, use_tta=False):
     model.eval()
     lm, am1, am5 = AverageMeter(), AverageMeter(), AverageMeter()
     for imgs, labels in loader:
         imgs   = imgs.to(device, non_blocking=True)
         labels = labels.to(device, non_blocking=True)
-        out    = model(imgs)
+        out    = tta_predict(model, imgs) if use_tta else model(imgs)
         if labels.dim() == 2:
             labels = labels.argmax(dim=1)
         loss   = F.cross_entropy(out, labels)
@@ -233,7 +311,15 @@ def run_experiment(config, args, train_loader, val_loader,
     logger.info(f'{"="*72}')
 
     model = build_model(config, num_classes, args.base_ch,
-                        args.num_heads, args.C, args.dropout).to(device)
+                    args.num_heads, args.C, args.dropout,
+                    args.img_size).to(device)
+    if args.ema == 'on':
+        use_ema = True
+    elif args.ema == 'off':
+        use_ema = False
+    else:                     # 'legacy' — reproduces the pre-Aug-2026 runs
+        use_ema = (config == 'exp7')
+    ema = EMA(model, decay=args.ema_decay) if use_ema else None
 
     total = sum(p.numel() for p in model.parameters())
     logger.info(f'  Params : {total:,}  ({total/1e6:.3f} M)  '
@@ -274,8 +360,17 @@ def run_experiment(config, args, train_loader, val_loader,
     for ep in range(start_epoch, args.epochs + 1):
         t0 = time.time()
         tr_loss, tr_acc = train_epoch(model, train_loader, criterion,
-                                      optimizer, scaler, device, logger, ep)
+                                      optimizer, scaler, ema, device, logger, ep)
+
+        use_ema_this_epoch = bool(ema is not None and ep >= args.ema_warmup_epochs)
+        if use_ema_this_epoch:
+            ema.apply_shadow()
+
         va_loss, va_acc, va5 = validate(model, val_loader, criterion, device)
+
+        if use_ema_this_epoch:
+            ema.restore()
+
         scheduler.step()
         cur_lr = scheduler.get_last_lr()[0]
 
@@ -291,8 +386,15 @@ def run_experiment(config, args, train_loader, val_loader,
 
         if va_acc > best_acc:
             best_acc, best_ep, no_imp = va_acc, ep, 0
-            torch.save(dict(epoch=ep, model_state=model.state_dict(),
-                            val_acc=va_acc, config=config),
+            checkpoint_state = (
+                {k: v.detach().cpu() for k, v in ema.shadow.items()}
+                if ema is not None else model.state_dict()
+            )
+            torch.save(dict(epoch=ep,
+                            model_state=checkpoint_state,
+                            val_acc=va_acc, config=config,
+                            ema_state=(ema.state_dict() if ema is not None else None),
+                            ),
                        save_dir / f'{config}_best.pt')
             logger.info(f'   [BEST] new best {best_acc:.2f}%  (epoch {best_ep})')
         else:
@@ -305,6 +407,17 @@ def run_experiment(config, args, train_loader, val_loader,
             logger.info(f'  Early stop at epoch {ep}  '
                         f'(best {best_acc:.2f}% @ ep {best_ep})')
             break
+
+    final_tta_acc = None
+    if ema is not None:
+        ema.apply_shadow()
+        final_use_tta = not args.no_tta
+        final_loss, final_tta_acc, final_top5 = validate(
+            model, val_loader, criterion, device, use_tta=final_use_tta)
+        logger.info(
+            f'  Final EMA eval | loss={final_loss:.4f} '
+            f'acc={final_tta_acc:.2f}% top5={final_top5:.2f}% '
+            f'tta={final_use_tta}')
 
     # ── Reparameterize if applicable ──────────────────────────────────────────
     if hasattr(model, 'reparameterize'):
@@ -330,8 +443,18 @@ def run_experiment(config, args, train_loader, val_loader,
     return dict(
         config       = config,
         description  = CONFIG_DESC[config],
+        # PRIMARY metric: best-epoch top-1, no TTA. Comparable across configs.
         best_val_acc = round(best_acc, 2),
+        # Secondary, EMA-only: final-weights top-1 with TTA. Never mix with the
+        # primary metric (the old code took max() of the two, which is invalid).
+        final_tta_acc= (round(final_tta_acc, 2)
+                        if final_tta_acc is not None else None),
+        ema_best_val_acc = round(best_acc, 2),
         best_epoch   = best_ep,
+        seed         = args.seed,
+        img_size     = args.img_size,
+        train_ratio  = args.train_ratio,
+        ema_used     = bool(ema is not None),
         params_M     = round(total / 1e6, 4),
         size_MB      = round(total * 4 / 1024**2, 2),
         inf_ms       = round(inf_ms, 2),
@@ -357,15 +480,24 @@ def main():
     p.add_argument('--num_heads',       type=int,   default=4)
     p.add_argument('--C',               type=int,   default=16)
     p.add_argument('--dropout',         type=float, default=0.3)
-    p.add_argument('--epochs',          type=int,   default=300)
+    p.add_argument('--epochs',          type=int,   default=400)
     p.add_argument('--batch_size',      type=int,   default=64)
     p.add_argument('--lr',              type=float, default=0.01)
     p.add_argument('--min_lr',          type=float, default=1e-6)
     p.add_argument('--warmup_epochs',   type=int,   default=5)
     p.add_argument('--momentum',        type=float, default=0.937)
     p.add_argument('--weight_decay',    type=float, default=0.0005)
-    p.add_argument('--label_smoothing', type=float, default=0.15)
-    p.add_argument('--patience',        type=int,   default=60)
+    p.add_argument('--label_smoothing', type=float, default=0.05)
+    p.add_argument('--patience',        type=int,   default=80)
+    p.add_argument('--ema_decay',       type=float, default=0.999)
+    p.add_argument('--ema_warmup_epochs', type=int, default=30)
+    p.add_argument('--no_tta',          action='store_true')
+    p.add_argument('--ema', choices=['on', 'off', 'legacy'],
+                   default='legacy',
+                   help="EMA policy. 'legacy' = EMA for exp7 only, which "
+                        "reproduces the earlier runs. Use 'on' or 'off' to "
+                        "apply it uniformly -- required for any fair "
+                        "cross-config comparison.")
     p.add_argument('--configs',         nargs='+',  default=['exp3'],
                    choices=ALL_CONFIGS,
                    help='Which experiments to run. Default: exp3 only')
@@ -426,7 +558,7 @@ def main():
     logger.info('\n' + '=' * 72)
     logger.info('  RESULTS')
     logger.info('=' * 72)
-    logger.info(f"  {'Config':<12} {'Acc%':>7} {'ΔAcc':>7} "
+    logger.info(f"  {'Config':<12} {'Acc%':>7} {'DeltaAcc':>7} "
                 f"{'Params(M)':>10} {'MB':>6} {'InfMS':>7} {'FPS':>6}")
     logger.info('-' * 72)
 
@@ -450,7 +582,7 @@ def main():
     summary = dict(results=results, settings=vars(args))
     with open(save_dir / 'results.json', 'w') as f:
         json.dump(summary, f, indent=2)
-    logger.info(f'  Saved → {save_dir / "results.json"}')
+    logger.info(f'  Saved -> {save_dir / "results.json"}')
 
 
 if __name__ == '__main__':
