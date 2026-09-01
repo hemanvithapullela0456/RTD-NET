@@ -1,65 +1,56 @@
 """
-rtdnet_v3.py  —  RTD-Net V3
-============================
-One change over rtdnet_v2.py:
-    single ECTBPlus  →  two stacked ECTBPlus blocks
+rtdnet_v3_final.py  —  RTD-Net V3 (Final)
+==========================================
+Changes over rtdnet_v2.py:
+    Two differentiated ECTB blocks instead of one:
+        ectb1  = ECTBLocal   (local-biased,  alpha_init=0.3, BN, no FFN)
+        ectb2  = ECTBGlobal  (global-biased, alpha_init=0.7, FFN + LayerNorm)
 
-Everything else is byte-for-byte identical to rtdnet_v2.py.
+    LEM is UNCHANGED from V2 — three separate RepLEM blocks at b*2 / b*4 / b*8.
 
-WHY TWO ECTBPlus BLOCKS
-------------------------
-Your V2 training curve (95.16% best, epoch 297/300) shows val accuracy
-still slowly climbing at the end — not plateaued. The model hasn't hit
-a representational ceiling, it just needs more refinement capacity at
-the /32 feature level where scene-level reasoning happens.
+WHY DIFFERENTIATED ECTBs (TRS-inspired)
+-----------------------------------------
+Stacking two identical ECTBPlus blocks gives diminishing returns — the second
+block sees already-attended features and tends to learn redundant patterns.
 
-Two ECTBPlus blocks give the attention mechanism two passes:
+TRS (Zhang et al., 2021) solves this with a "CNN-like → Transformer-like"
+progression where each stage has a distinct role:
+    MHSA-Bottleneck      →  heavier on local conv, lighter on global attention
+    Transformer Encoder  →  pure attention + FFN, LayerNorm
 
-  ectb1: attends over raw conv5 features
-         → captures which object types co-occur (what)
-  ectb2: attends over already-refined ectb1 output
-         → captures higher-order spatial relationships (where)
+We apply the same principle:
+    ECTBLocal   = MHSA-Bottleneck analogue  (alpha=0.3: DW conv dominates)
+    ECTBGlobal  = Transformer encoder analogue (alpha=0.7: attention dominates
+                  + FFN with 2x expansion + LayerNorm)
 
-This is the same principle as stacking transformer layers in ViT.
-One layer captures first-order dependencies; subsequent layers build
-compositional structure on top. For 30 aerial scene classes where
-'port', 'resort', 'stadium' differ in object arrangement more than
-object identity, the second pass is directly useful.
+Three concrete differences that force differentiation:
+    1. alpha initialisation  (0.3 vs 0.7)
+    2. FFN block in ECTBGlobal (Linear -> GeLU -> Linear, ffn_expand x hidden)
+    3. LayerNorm on FFN output vs BN throughout ECTBLocal
 
-PARAM COST
-----------
-V2   : ~3.29M
-V3   : ~3.29M + 198K (one more ECTBPlus at mid_ch=C//2=256) = ~3.49M
+PARAM BUDGET
+-------------
+ECTBLocal  (b*16=512ch, mid=256, heads=4):  same as original ECTBPlus ~198K
+ECTBGlobal (b*16=512ch, FFN 2x expand)  :  198K + 2x(512x1024) ~1.25M
+Total model                              :  ~3.29M + 198K + 1.25M ~4.74M
 
-Note: ECTBPlus uses mid_ch=C//2 (restored in V2). Each block costs
-~198K params. Adding one more is cheap relative to the expected gain.
+If budget is tight, pass ffn_expand=1 to ECTBGlobal:
+    FFN ~ 2x(512x512) ~525K  ->  total ~4.0M
 
 FORWARD ORDER
--------------
-ectb1 → ectb2 → sppf
-
-sppf (LiteASPP) aggregates multi-scale context AFTER both attention
-passes, which is the correct order: attend first, then pool scales.
-
-EXPECTED GAIN
--------------
-V2 (label_smooth=0.15)  : 95.16%
-V3 (label_smooth=0.05)  : 96.5–97.5%
-  architectural gain     : ~0.5–0.8%
-  label smoothing fix    : ~0.8–1.2%
+--------------
+conv5 -> ectb1 (local) -> ectb2 (global) -> sppf -> lateral -> aph -> pool -> fc
 
 TRAINING COMMAND
-----------------
-Register as exp4 in train_progressive.py, then:
-
-    python train_progressive.py \
-        --data data/aid \
-        --dataset aid \
-        --train_ratio 0.5 \
-        --configs exp4 \
-        --label_smoothing 0.05 \
-        --epochs 350 \
-        --patience 80
+-----------------
+python train_progressive.py \\
+    --data data/aid \\
+    --dataset aid \\
+    --train_ratio 0.5 \\
+    --configs exp4 \\
+    --label_smoothing 0.05 \\
+    --epochs 350 \\
+    --patience 80
 """
 
 import torch
@@ -67,9 +58,9 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Shared helpers — identical to rtdnet_v2.py
-# ─────────────────────────────────────────────────────────────────────────────
+# =============================================================================
+# Shared helpers
+# =============================================================================
 
 class ConvBNSiLU(nn.Module):
     def __init__(self, in_ch, out_ch, kernel=1, stride=1,
@@ -99,9 +90,9 @@ class DSConvBNSiLU(nn.Module):
         return self.act(self.bn(self.pw(self.dw(x))))
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Rep3x3 — identical to rtdnet_v2.py
-# ─────────────────────────────────────────────────────────────────────────────
+# =============================================================================
+# Rep3x3
+# =============================================================================
 
 class Rep3x3(nn.Module):
     def __init__(self, channels):
@@ -159,9 +150,9 @@ class Rep3x3(nn.Module):
                 self.bn_id.bias - self.bn_id.running_mean * s)
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# RepLEM — identical to rtdnet_v2.py
-# ─────────────────────────────────────────────────────────────────────────────
+# =============================================================================
+# RepLEM  (unchanged from V2)
+# =============================================================================
 
 class RepLEM(nn.Module):
     def __init__(self, in_ch, out_ch=None, C=16):
@@ -188,9 +179,9 @@ class RepLEM(nn.Module):
         return F.silu(out + self.skip(x))
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# CMHSA — identical to rtdnet_v2.py
-# ─────────────────────────────────────────────────────────────────────────────
+# =============================================================================
+# CMHSA  (unchanged from V2)
+# =============================================================================
 
 class CMHSA(nn.Module):
     def __init__(self, dim, num_heads=4):
@@ -220,11 +211,15 @@ class CMHSA(nn.Module):
         return self.proj(out.view(B, T, C)).permute(0, 2, 1).view(B, C, H, W)
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# ECTBPlus — identical to rtdnet_v2.py (mid_ch = C//2, DW positional bias)
-# ─────────────────────────────────────────────────────────────────────────────
+# =============================================================================
+# ECTBLocal  --  pass 1, CNN-like  (MHSA-Bottleneck analogue from TRS)
+#
+# alpha_init = 0.3  ->  DW positional conv dominates, attention refines
+# Normalisation    : BatchNorm throughout (still in CNN territory)
+# No FFN           : cheap, spatially aware, learns "what co-occurs where"
+# =============================================================================
 
-class ECTBPlus(nn.Module):
+class ECTBLocal(nn.Module):
     def __init__(self, in_ch, out_ch=None, num_heads=4):
         super().__init__()
         out_ch = out_ch or in_ch
@@ -237,7 +232,8 @@ class ECTBPlus(nn.Module):
         self.dw_pos = nn.Conv2d(mid_ch, mid_ch, 3, 1, 1,
                                 groups=mid_ch, bias=False)
         self.bn_pos = nn.BatchNorm2d(mid_ch)
-        self.alpha  = nn.Parameter(torch.tensor(0.5))
+        # alpha=0.3 -> local DW path dominates
+        self.alpha  = nn.Parameter(torch.tensor(0.3))
 
         self.conv2  = nn.Conv2d(mid_ch, out_ch, 1, bias=False)
         self.bn     = nn.BatchNorm2d(out_ch)
@@ -254,9 +250,80 @@ class ECTBPlus(nn.Module):
         return F.silu(self.bn(self.conv2(mixed)) + self.skip(x))
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# LiteASPP — identical to rtdnet_v2.py
-# ─────────────────────────────────────────────────────────────────────────────
+# =============================================================================
+# ECTBGlobal  --  pass 2, Transformer-like  (Transformer encoder analogue)
+#
+# alpha_init = 0.7  ->  attention dominates, DW conv adds positional grounding
+# FFN block  : LayerNorm -> Linear -> GeLU -> Dropout -> Linear -> Dropout
+# LayerNorm  : on FFN output (sequence-level reasoning like TRS encoder)
+#
+# Three things that make this genuinely different from ECTBLocal:
+#   1. alpha init 0.7 vs 0.3
+#   2. FFN with residual connection
+#   3. LayerNorm instead of BN on the FFN path
+# =============================================================================
+
+class ECTBGlobal(nn.Module):
+    def __init__(self, in_ch, out_ch=None, num_heads=4, ffn_expand=2):
+        super().__init__()
+        out_ch = out_ch or in_ch
+        mid_ch = max(in_ch // 2, 1)
+        while mid_ch % num_heads != 0:
+            num_heads = max(1, num_heads // 2)
+
+        # --- Attention path (same structure as ECTBLocal) ---
+        self.conv1  = ConvBNSiLU(in_ch, mid_ch, 1)
+        self.cmhsa  = CMHSA(mid_ch, num_heads=num_heads)
+        self.dw_pos = nn.Conv2d(mid_ch, mid_ch, 3, 1, 1,
+                                groups=mid_ch, bias=False)
+        self.bn_pos = nn.BatchNorm2d(mid_ch)
+        # alpha=0.7 -> attention dominates
+        self.alpha  = nn.Parameter(torch.tensor(0.7))
+
+        self.conv2  = nn.Conv2d(mid_ch, out_ch, 1, bias=False)
+        self.bn     = nn.BatchNorm2d(out_ch)
+        self.skip   = (nn.Identity() if in_ch == out_ch else
+                       nn.Sequential(nn.Conv2d(in_ch, out_ch, 1, bias=False),
+                                     nn.BatchNorm2d(out_ch)))
+
+        # --- FFN block (the key differentiator vs ECTBLocal) ---
+        # Mirrors TRS Transformer encoder: LN -> FC1 -> GeLU -> FC2 -> LN
+        ffn_hidden   = out_ch * ffn_expand
+        self.ffn_ln1 = nn.LayerNorm(out_ch)
+        self.ffn_fc1 = nn.Linear(out_ch, ffn_hidden)
+        self.ffn_act = nn.GELU()
+        self.ffn_drop= nn.Dropout(0.1)
+        self.ffn_fc2 = nn.Linear(ffn_hidden, out_ch)
+        self.ffn_ln2 = nn.LayerNorm(out_ch)
+
+    def forward(self, x):
+        B, C, H, W = x.shape
+
+        # --- Attention + local mix (identical to ECTBLocal) ---
+        feat  = self.conv1(x)
+        attn  = self.cmhsa(feat)
+        local = self.bn_pos(self.dw_pos(feat))
+        a     = self.alpha.clamp(0., 1.)
+        mixed = a * attn + (1. - a) * local
+        y     = F.silu(self.bn(self.conv2(mixed)) + self.skip(x))
+
+        # --- FFN refinement ---
+        # Flatten spatial dims for LN + Linear, then restore
+        y_seq = y.permute(0, 2, 3, 1).reshape(B * H * W, C)    # (BHW, C)
+        y_seq = y_seq + self.ffn_drop(
+                    self.ffn_fc2(
+                        self.ffn_drop(
+                            self.ffn_act(
+                                self.ffn_fc1(self.ffn_ln1(y_seq))))))
+        y_seq = self.ffn_ln2(y_seq)
+        y     = y_seq.reshape(B, H, W, C).permute(0, 3, 1, 2)  # (B, C, H, W)
+
+        return y
+
+
+# =============================================================================
+# LiteASPP
+# =============================================================================
 
 class LiteASPP(nn.Module):
     def __init__(self, in_ch, out_ch):
@@ -283,9 +350,9 @@ class LiteASPP(nn.Module):
                                     self.b2(x), g], dim=1))
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# LateralFusion — identical to rtdnet_v2.py
-# ─────────────────────────────────────────────────────────────────────────────
+# =============================================================================
+# LateralFusion
+# =============================================================================
 
 class LateralFusion(nn.Module):
     def __init__(self, skip_ch, main_ch):
@@ -300,9 +367,9 @@ class LateralFusion(nn.Module):
         return main + s
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# TwoScalePool — identical to rtdnet_v2.py
-# ─────────────────────────────────────────────────────────────────────────────
+# =============================================================================
+# TwoScalePool
+# =============================================================================
 
 class TwoScalePool(nn.Module):
     def __init__(self, in_ch):
@@ -315,9 +382,9 @@ class TwoScalePool(nn.Module):
         return self.proj(torch.cat([g1, g2], dim=1))
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# NAM + APH — identical to rtdnet_v2.py
-# ─────────────────────────────────────────────────────────────────────────────
+# =============================================================================
+# NAM + APH
+# =============================================================================
 
 class NAMChannelAttention(nn.Module):
     def __init__(self, channels):
@@ -364,29 +431,34 @@ class APH(nn.Module):
         return self.conv(self.nam(x))
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# RTDNetV3 — V2 + double ECTBPlus
-# ─────────────────────────────────────────────────────────────────────────────
+# =============================================================================
+# RTDNetV3  --  final
+# =============================================================================
 
-class RTDNetV3(nn.Module):
+class RTDNetV4(nn.Module):
     """
-    RTD-Net V3  —  ~3.49M parameters.
+    RTD-Net V4 (Final)
 
-    Stack vs V2:
-        Slim      : DSConvBNSiLU conv5, SPPF→SPPFSlim, ECTB mid//4
-        exp1      : LiteASPP
-        exp2      : RepLEM
-        V2        : ECTBPlus (mid//2 + DW bias), LateralFusion, TwoScalePool
-        V3 (this) : ectb1 + ectb2  (two stacked ECTBPlus)   ← ONLY CHANGE
+    Architecture
+    ------------
+    Backbone  : conv1 -> conv2 -> lem1 -> conv3 -> lem2 -> conv4 -> lem3 -> conv5
+    ECTB pair : ECTBLocal  (pass 1: local-biased, alpha=0.3, no FFN)
+                ECTBGlobal (pass 2: global-biased, alpha=0.7, FFN + LayerNorm)
+    Neck      : LiteASPP -> LateralFusion -> APH
+    Head      : TwoScalePool -> Dropout -> Linear
 
-    Forward:
-        ... → conv5 → ectb1 → ectb2 → sppf → lateral → aph → pool → fc
+    Parameter estimate (base_ch=32)
+    --------------------------------
+    ffn_expand=1  ->  ~4.0M
+    ffn_expand=2  ->  ~4.7M  (default, recommended)
     """
+
     def __init__(self, num_classes=30, base_ch=32, num_heads=4,
-                 C=16, dropout=0.3):
+                 C=16, dropout=0.3, ffn_expand=2):
         super().__init__()
         b = base_ch
 
+        # Backbone
         self.conv1 = ConvBNSiLU(3,   b,    3, stride=2)
         self.conv2 = ConvBNSiLU(b,   b*2,  3, stride=2)
         self.lem1  = RepLEM(b*2, b*2, C=C)
@@ -396,16 +468,19 @@ class RTDNetV3(nn.Module):
         self.lem3  = RepLEM(b*8, b*8, C=C)
         self.conv5 = DSConvBNSiLU(b*8, b*16, stride=2)
 
+        # Resolve safe head count for ECTB mid_ch = ectb_ch // 2
         ectb_ch    = b * 16
         safe_heads = num_heads
-        while ectb_ch // 2 % safe_heads != 0:
+        while (ectb_ch // 2) % safe_heads != 0:
             safe_heads = max(1, safe_heads // 2)
 
-        # ── THE ONLY CHANGE OVER V2 ──────────────────────────────────────────
-        self.ectb1 = ECTBPlus(ectb_ch, ectb_ch, num_heads=safe_heads)
-        self.ectb2 = ECTBPlus(ectb_ch, ectb_ch, num_heads=safe_heads)
-        # ────────────────────────────────────────────────────────────────────
+        # Differentiated ECTB pair
+        self.ectb1 = ECTBLocal(ectb_ch, ectb_ch, num_heads=safe_heads)
+        self.ectb2 = ECTBGlobal(ectb_ch, ectb_ch,
+                                num_heads=safe_heads,
+                                ffn_expand=ffn_expand)
 
+        # Neck + head
         self.sppf    = LiteASPP(b*16, b*16)
         self.lateral = LateralFusion(b*8, b*16)
         self.aph     = APH(b*16, b*16)
@@ -420,24 +495,32 @@ class RTDNetV3(nn.Module):
             if isinstance(m, nn.Conv2d):
                 nn.init.kaiming_normal_(m.weight, mode='fan_out',
                                         nonlinearity='relu')
-                if m.bias is not None: nn.init.zeros_(m.bias)
+                if m.bias is not None:
+                    nn.init.zeros_(m.bias)
             elif isinstance(m, (nn.BatchNorm2d, nn.InstanceNorm2d)):
                 if m.weight is not None: nn.init.ones_(m.weight)
                 if m.bias   is not None: nn.init.zeros_(m.bias)
+            elif isinstance(m, nn.LayerNorm):
+                nn.init.ones_(m.weight)
+                nn.init.zeros_(m.bias)
             elif isinstance(m, nn.Linear):
                 nn.init.normal_(m.weight, 0, 0.01)
-                if m.bias is not None: nn.init.zeros_(m.bias)
+                if m.bias is not None:
+                    nn.init.zeros_(m.bias)
 
     def forward(self, x):
-        x    = self.conv2(self.conv1(x))
-        x    = self.conv3(self.lem1(x))
-        x    = self.conv4(self.lem2(x))
-        skip = self.lem3(x)               # /16 saved for lateral
-        x    = self.conv5(skip)           # /32
-        # ── THE ONLY CHANGE OVER V2 ──────────────────────────────────────────
-        x    = self.ectb1(x)
-        x    = self.sppf(self.ectb2(x))
-        # ────────────────────────────────────────────────────────────────────
+        # Backbone
+        x    = self.conv2(self.conv1(x))      # /4,  b*2
+        x    = self.conv3(self.lem1(x))       # /8,  b*4
+        x    = self.conv4(self.lem2(x))       # /16, b*8
+        skip = self.lem3(x)                    # /16, b*8  saved for lateral
+        x    = self.conv5(skip)                # /32, b*16
+
+        # Differentiated ECTB pair
+        x    = self.ectb1(x)                   # local pass  (CNN-like)
+        x    = self.sppf(self.ectb2(x))        # global pass (Transformer-like) -> SPPF
+
+        # Neck + head
         x    = self.lateral(skip, x)
         x    = self.aph(x)
         return self.fc(self.drop(self.pool(x)))
@@ -457,31 +540,31 @@ class RTDNetV3(nn.Module):
         return total, trainable
 
 
-# ─────────────────────────────────────────────────────────────────────────────
+# =============================================================================
 # Sanity check
-# ─────────────────────────────────────────────────────────────────────────────
+# =============================================================================
 
 if __name__ == '__main__':
     import time
 
-    V2_PARAMS = 3_290_000
-
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-    model  = RTDNetV3(num_classes=30, base_ch=32).to(device)
-    total, _ = model.count_parameters()
 
-    print(f'V2 (single ECTBPlus) : ~{V2_PARAMS:,}  ({V2_PARAMS/1e6:.3f} M)')
-    print(f'V3 (double ECTBPlus) :  {total:,}  ({total/1e6:.3f} M)')
-    print(f'Delta                : +{total - V2_PARAMS:,}')
-    print(f'Model size MB        :  {total*4/1024**2:.2f}')
+    print('--- Parameter counts ---')
+    for ffn_exp in [1, 2]:
+        m = RTDNetV4(num_classes=30, base_ch=32, ffn_expand=ffn_exp).to(device)
+        total, _ = m.count_parameters()
+        print(f'  ffn_expand={ffn_exp}  ->  {total:,} params  ({total/1e6:.2f}M)')
 
+    print('\n--- Shape checks ---')
+    model = RTDNetV4(num_classes=30, base_ch=32, ffn_expand=2).to(device)
     for res in [224, 640]:
         dummy = torch.randn(2, 3, res, res).to(device)
         with torch.no_grad():
             out = model(dummy)
         assert out.shape == (2, 30), f'shape mismatch at {res}px'
-        print(f'{res}×{res} → {out.shape}  ✓')
+        print(f'  {res}x{res} -> {out.shape}  OK')
 
+    print('\n--- Latency (224px, bs=1) ---')
     model.eval()
     dummy1 = torch.randn(1, 3, 224, 224).to(device)
     with torch.no_grad():
@@ -489,11 +572,16 @@ if __name__ == '__main__':
         t0 = time.perf_counter()
         for _ in range(100): model(dummy1)
     ms = (time.perf_counter() - t0) / 100 * 1000
-    print(f'Latency 224px bs=1: {ms:.1f} ms  (~{1000/ms:.0f} FPS)')
+    print(f'  {ms:.1f} ms  (~{1000/ms:.0f} FPS)')
 
+    print('\n--- Reparameterize ---')
     model.reparameterize()
     total_fused, _ = model.count_parameters()
-    print(f'After reparameterize: {total_fused:,}  ({total_fused/1e6:.3f} M)')
+    print(f'  After fuse: {total_fused:,}  ({total_fused/1e6:.2f}M)')
     with torch.no_grad():
         out2 = model(dummy1)
-    print(f'Post-fuse forward OK: {out2.shape}  ✓')
+    print(f'  Post-fuse forward: {out2.shape}  OK')
+
+    print('\n--- Alpha values (role separation) ---')
+    print(f'  ECTBLocal  alpha: {model.ectb1.alpha.item():.3f}  (init 0.3 -> local-biased)')
+    print(f'  ECTBGlobal alpha: {model.ectb2.alpha.item():.3f}  (init 0.7 -> global-biased)')
