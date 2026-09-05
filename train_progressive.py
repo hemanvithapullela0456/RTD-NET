@@ -45,7 +45,8 @@ sys.stdout.reconfigure(encoding='utf-8')
 # ─── Model registry ───────────────────────────────────────────────────────────
 
 def build_model(config: str, num_classes: int, base_ch: int,
-                num_heads: int, C: int, dropout: float, img_size: int):
+                num_heads: int, C: int, dropout: float, img_size: int,
+                branch_drop: float = 0.0):
     if config == 'baseline':
         from rtdnet_slim import RTDNetClassifier
         return RTDNetClassifier(num_classes=num_classes, base_ch=base_ch,
@@ -98,15 +99,19 @@ def build_model(config: str, num_classes: int, base_ch: int,
             feat_spatial=(h32, w32),
             lfg_spatial=(h16, w16)
         )
-    elif config in ('exp8', 'exp9'):
+    elif config in ('exp8', 'exp9', 'exp10'):
         from rtdnet_v8 import RTDNetV8
         # exp8 keeps exp4's width; exp9 widens to spend the parameters freed by
         # the restructuring, landing on exp4's 5.0 M budget for a matched-size
         # comparison. feat_hw lets LiteASPPv2 cap its dilations to the map.
+        # exp10 is exp8 plus BS-LEM (branch-stochastic masking); identical
+        # parameter count and zero inference cost, so it is only a
+        # training-time change.
         return RTDNetV8(num_classes=num_classes,
-                        base_ch=(base_ch if config == 'exp8' else 44),
+                        base_ch=(44 if config == 'exp9' else base_ch),
                         num_heads=num_heads, C=C, dropout=dropout,
-                        feat_hw=max(1, img_size // 32))
+                        feat_hw=max(1, img_size // 32),
+                        branch_drop=(branch_drop if config == 'exp10' else 0.0))
     else:
         raise ValueError(f'Unknown config: {config}')
 
@@ -122,10 +127,12 @@ CONFIG_DESC = {
     'exp7': 'RTDNet V7: DualLateralFusion + LightFreqGate + SEChannelAttention + GeMPool (arch +7)',
     'exp8': 'RTDNet V8 @base32 (~2.7 M): size-aware dilations + DS-ASPP + cheap GeM head',
     'exp9': 'RTDNet V8 @base44 (~5.1 M): same, widened to the exp4 budget',
+    'exp10': 'RTDNet V8 + BS-LEM: branch-stochastic masking over the C '
+             'block-diagonal LEM paths (train-time only, 0 inference cost)',
 }
 
 ALL_CONFIGS = ['baseline', 'exp1', 'exp2', 'exp3', 'exp4', 'exp5', 'exp6',
-               'exp7', 'exp8', 'exp9']
+               'exp7', 'exp8', 'exp9', 'exp10']
 
 
 # ─── Data loading ─────────────────────────────────────────────────────────────
@@ -312,7 +319,10 @@ def run_experiment(config, args, train_loader, val_loader,
 
     model = build_model(config, num_classes, args.base_ch,
                     args.num_heads, args.C, args.dropout,
-                    args.img_size).to(device)
+                    args.img_size, args.branch_drop).to(device)
+    if config == 'exp10':
+        logger.info(f'  Branch drop  : {args.branch_drop}  (BS-LEM active on '
+                    f'lem1/lem2/lem3; zero inference cost)')
     if args.ema == 'on':
         use_ema = True
     elif args.ema == 'off':
@@ -348,6 +358,26 @@ def run_experiment(config, args, train_loader, val_loader,
     start_epoch = 1
 
     history = dict(train_loss=[], train_acc=[], val_loss=[], val_acc=[])
+
+    if args.init_weights and os.path.isfile(args.init_weights):
+        # Transfer init: load every tensor whose name AND shape match. The
+        # classifier is skipped because the source task has a different class
+        # count, so it stays randomly initialised.
+        ckpt = torch.load(args.init_weights, map_location=device)
+        src  = ckpt.get('model_state', ckpt)
+        tgt  = model.state_dict()
+        keep = {k: v for k, v in src.items()
+                if k in tgt and tgt[k].shape == v.shape and not k.startswith('fc.')}
+        skipped = [k for k in src if k not in keep]
+        model.load_state_dict(keep, strict=False)
+        logger.info(f'  Init weights  : {args.init_weights}')
+        logger.info(f'  Loaded {len(keep)}/{len(src)} tensors '
+                    f'({sum(v.numel() for v in keep.values())/1e6:.3f} M); '
+                    f'skipped {len(skipped)}')
+        if skipped:
+            logger.info(f'  Skipped: {skipped[:6]}{" ..." if len(skipped) > 6 else ""}')
+        if not keep:
+            raise RuntimeError('init_weights matched nothing -- wrong checkpoint?')
 
     if args.resume and os.path.isfile(args.resume):
         ckpt = torch.load(args.resume, map_location=device)
@@ -492,6 +522,11 @@ def main():
     p.add_argument('--ema_decay',       type=float, default=0.999)
     p.add_argument('--ema_warmup_epochs', type=int, default=30)
     p.add_argument('--no_tta',          action='store_true')
+    p.add_argument('--branch_drop', type=float, default=0.0,
+                   help='exp10 only: BS-LEM branch drop probability. Masks '
+                        'whole block-diagonal LEM paths during training; '
+                        'inactive at eval, so inference cost and parameter '
+                        'count are unchanged. 0.0 == plain RepLEM.')
     p.add_argument('--ema', choices=['on', 'off', 'legacy'],
                    default='legacy',
                    help="EMA policy. 'legacy' = EMA for exp7 only, which "
@@ -508,6 +543,11 @@ def main():
                    help='Disable automatic mixed precision')
     p.add_argument('--resume', type=str, default='',
                help='Path to checkpoint to resume from')
+    p.add_argument('--init_weights', type=str, default='',
+                   help='Checkpoint to initialise from (transfer learning). '
+                        'Loads name+shape-matching tensors except the fc head, '
+                        'so the source task may have a different class count. '
+                        'Unlike --resume this does not restore epoch/optimiser.')
     args = p.parse_args()
 
     save_dir = (Path(args.save_dir) /

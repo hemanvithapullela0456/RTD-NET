@@ -159,17 +159,32 @@ class RTDNetV8(nn.Module):
     """
 
     def __init__(self, num_classes=30, base_ch=32, num_heads=4, C=16,
-                 dropout=0.3, feat_hw=7, cell_dim=128, ds_aspp=True):
+                 dropout=0.3, feat_hw=7, cell_dim=128, ds_aspp=True,
+                 branch_drop=0.0):
         super().__init__()
         b = base_ch
 
+        # branch_drop > 0 swaps in BS-LEM (branch-level stochastic masking over
+        # the C block-diagonal paths; see gelem.py). At 0 this is RepLEM
+        # verbatim, so exp8 stays bit-reproducible and its 95.05 +/- 0.17
+        # result remains the p=0 control.
+        self.branch_drop = branch_drop
+        if branch_drop > 0:
+            from gelem import BSRepLEM
+
+            def lem(ci, co):
+                return BSRepLEM(ci, co, C=C, branch_drop=branch_drop)
+        else:
+            def lem(ci, co):
+                return RepLEM(ci, co, C=C)
+
         self.conv1 = ConvBNSiLU(3,   b,    3, stride=2)
         self.conv2 = ConvBNSiLU(b,   b*2,  3, stride=2)
-        self.lem1  = RepLEM(b*2, b*2, C=C)
+        self.lem1  = lem(b*2, b*2)
         self.conv3 = ConvBNSiLU(b*2, b*4,  3, stride=2)
-        self.lem2  = RepLEM(b*4, b*4, C=C)
+        self.lem2  = lem(b*4, b*4)
         self.conv4 = ConvBNSiLU(b*4, b*8,  3, stride=2)
-        self.lem3  = RepLEM(b*8, b*8, C=C)
+        self.lem3  = lem(b*8, b*8)
         self.conv5 = DSConvBNSiLU(b*8, b*16, stride=2)
 
         ectb_ch    = b * 16

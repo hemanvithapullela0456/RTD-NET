@@ -43,6 +43,7 @@ ROOT     = Path(__file__).parent
 OUT      = ROOT / "runs" / "seedmatrix"
 CONFIGS  = ["exp4", "exp7"]          # overridable with --configs
 SEEDS    = [42, 1337, 2024]          # overridable with --seeds
+BRANCH_DROP = 0.0                    # overridable with --branch_drop (exp10)
 
 # Established 2026-08-29 over 3 seeds on this exact protocol. New configs are
 # judged against it instead of re-running exp4 every time.
@@ -51,7 +52,7 @@ BASELINE = ("exp4", 95.13, 0.19)
 # Per-epoch seconds measured on the RTX 3060 at 224 px, used only for ETA.
 # num_workers swept: 4 -> 47s, 6 -> 53s, 8 -> 56s, 24 -> 136s. More workers
 # hurt (process contention on Windows spawn), so 4 it is.
-EPOCH_SECS = {"exp4": 47, "exp7": 55, "exp8": 48, "exp9": 49}
+EPOCH_SECS = {"exp4": 47, "exp7": 55, "exp8": 48, "exp9": 49, "exp10": 49}
 
 COMMON = [
     "--data", "data/aid",
@@ -70,6 +71,10 @@ COMMON = [
 
 
 def run_dir(config: str, seed: int) -> Path:
+    # p goes in the directory name so several branch_drop values coexist
+    # instead of colliding on one exp10_s42 dir.
+    if BRANCH_DROP > 0:
+        return OUT / f"{config}_p{BRANCH_DROP:g}_s{seed}"
     return OUT / f"{config}_s{seed}"
 
 
@@ -148,14 +153,19 @@ def summarize() -> None:
 
 
 def main() -> None:
-    global CONFIGS, SEEDS
+    global CONFIGS, SEEDS, BRANCH_DROP, COMMON
     p = argparse.ArgumentParser()
     p.add_argument("--dry_run",   action="store_true")
     p.add_argument("--summarize", action="store_true")
     p.add_argument("--configs",   nargs="+", default=CONFIGS)
     p.add_argument("--seeds",     nargs="+", type=int, default=SEEDS)
+    p.add_argument("--branch_drop", type=float, default=BRANCH_DROP,
+                   help="exp10 BS-LEM drop probability; also tags the run dir")
     args = p.parse_args()
     CONFIGS, SEEDS = args.configs, args.seeds
+    BRANCH_DROP = args.branch_drop
+    if BRANCH_DROP > 0:
+        COMMON = COMMON + ["--branch_drop", str(BRANCH_DROP)]
 
     if args.summarize:
         summarize()
