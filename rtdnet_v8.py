@@ -160,7 +160,7 @@ class RTDNetV8(nn.Module):
 
     def __init__(self, num_classes=30, base_ch=32, num_heads=4, C=16,
                  dropout=0.3, feat_hw=7, cell_dim=128, ds_aspp=True,
-                 branch_drop=0.0):
+                 branch_drop=0.0, asmp=None, asmp_dim=128):
         super().__init__()
         b = base_ch
 
@@ -199,8 +199,29 @@ class RTDNetV8(nn.Module):
         self.lateral = LateralFusion(b*8, b*16)
         self.aph     = APH(b*16, b*16)
         self.pool    = CheapTwoScalePool(b*16, cell_dim=cell_dim)
+
+        # ASMP: keeps the rotation-invariant spatial geometry that pooling
+        # otherwise destroys. None == exp8 byte-for-byte, so the existing
+        # 96.15 +/- 0.31 stays the control.
+        assert asmp in (None, '32', '32+16'), f"bad asmp: {asmp}"
+        self.asmp = asmp
+        self.asmp32 = self.asmp16 = None
+        head_dim = self.pool.out_dim
+        if asmp is not None:
+            from asmp import ASMPool
+            # reads the aph output: /32, b*16 channels
+            self.asmp32 = ASMPool(b*16, out_dim=asmp_dim, feat_hw=feat_hw)
+            head_dim += asmp_dim
+            if asmp == '32+16':
+                # reads the lem3 output: /16, b*8 channels. 4x the positions,
+                # so far less noisy second moments -- and it is the tensor the
+                # lateral skip already carries, so no extra forward cost.
+                self.asmp16 = ASMPool(b*8, out_dim=asmp_dim,
+                                      feat_hw=max(1, feat_hw * 2))
+                head_dim += asmp_dim
+
         self.drop    = nn.Dropout(dropout)
-        self.fc      = nn.Linear(self.pool.out_dim, num_classes)
+        self.fc      = nn.Linear(head_dim, num_classes)
 
         self._init_weights()
 
@@ -234,9 +255,13 @@ class RTDNetV8(nn.Module):
         x = self.ectb2(x)
         x = self.sppf(x)
         x = self.lateral(skip, x)
-        x = self.aph(x)
-        x = self.pool(x)
-        return self.fc(self.drop(x))
+        feat32 = self.aph(x)         # /32 map, kept rather than consumed
+        v = self.pool(feat32)
+        if self.asmp32 is not None:
+            v = torch.cat([v, self.asmp32(feat32)], dim=1)
+        if self.asmp16 is not None:
+            v = torch.cat([v, self.asmp16(skip)], dim=1)
+        return self.fc(self.drop(v))
 
     def reparameterize(self):
         n = 0

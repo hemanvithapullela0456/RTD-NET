@@ -209,11 +209,17 @@ def main() -> None:
         mins = (time.time() - t0) / 60
 
         if rc != 0:
+            # Continue rather than exit. A transient CUDA fault killed
+            # exp10 p=0.1 seed 1337 at epoch 325/400 on 2026-09-05
+            # (c10_cuda_check_implementation -> CUDAEvent::record), and the
+            # old sys.exit() meant seed 2024 never ran at all -- one flaky
+            # run silently cost the whole remaining sweep. Re-running the
+            # script picks up whatever is still missing.
             print(f"  FAILED rc={rc} after {mins:.0f} min -- see {d/'stdout.txt'}",
                   flush=True)
-            print("  stopping so the failure is not repeated 5 more times.",
-                  flush=True)
-            sys.exit(rc)
+            print("  continuing to the next run; re-run the script to retry "
+                  "this one.", flush=True)
+            continue
 
         r = find_result(config, seed)
         got = f"{r['best_val_acc']:.2f}%" if r else "no results.json (?)"

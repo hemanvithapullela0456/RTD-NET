@@ -1,0 +1,226 @@
+"""
+run_ctkd.py  —  the CTKD experiment schedule
+=============================================
+Resumable, retrying, stall-guarded queue for the Confusion-Targeted Knowledge
+Distillation experiments. Same machinery as run_queue.py; separate file so the
+CTKD stages can be reordered without disturbing the completed schedule work.
+
+STAGE 0 IS MANDATORY. Distillation needs teacher logits over the target label
+space, so the teacher must be fine-tuned on the target protocol first. The
+smoke test with a randomly-initialised teacher head reached only 6-12 % -- it
+was distilling noise. Stage 0 also doubles as a sanity check: an
+ImageNet-ResNet-50 teacher should land near 96-97 on AID 50 %, and RSP report
+97.89 for their MillionAID version.
+
+TEACHER CHOICE. This uses torchvision's ImageNet ResNet-50, which needs no
+download and is already cached. RSP's MillionAID-pretrained ResNet-50 would be
+a ~1.3-point stronger teacher (97.89 vs ~96.6) but requires a manual Google
+Drive fetch. Starting with the guaranteed teacher keeps the GPU busy; if the
+RSP checkpoint is obtained later, rerun stage 0 with
+--distill_teacher rsp_resnet50 --distill_teacher_ckpt <path>.
+
+Usage:
+    python run_ctkd.py              # run everything pending
+    python run_ctkd.py --summarize
+"""
+
+import argparse
+import json
+import subprocess
+import time
+from datetime import datetime
+from pathlib import Path
+
+PYTHON = r"C:\ProgramData\anaconda3\python.exe"
+ROOT = Path(__file__).parent
+TEACHER = "resnet50"
+# MillionAID-pretrained backbone from RSP (TGRS'22), 318/320 tensors match
+# torchvision ResNet-50. Deliberately the PRETRAINED backbone, not RSP's
+# AID/NWPU task checkpoints: those were fine-tuned on the authors' own
+# random splits, which overlap ~50 % with our validation split, so
+# distilling from them would leak validation labels.
+RSP_BACKBONE = "teachers/rsp_resnet50_millionaid.pth"
+
+AID = ["--data", "data/aid", "--dataset", "aid", "--train_ratio", "0.5"]
+COMMON = ["--img_size", "224", "--batch_size", "64", "--patience", "60",
+          "--warmup_epochs", "3", "--label_smoothing", "0.05",
+          "--ema", "off", "--num_workers", "4"]
+
+TEACHER_DIR = "runs/ctkd/teacher_aid"
+BASELINE = 96.15          # exp8 + NWPU pretrain, AID 50/50, 3 seeds
+BASELINE_SD = 0.31
+
+
+def nwpu_init():
+    h = sorted(ROOT.glob("runs/transfer/pretrain/*/exp8_best.pt"))
+    return str(h[0]) if h else None
+
+
+def teacher_ckpt():
+    # The teacher is trained as a plain classifier run; its checkpoint is the
+    # config-named best file inside the stage-0 directory.
+    for pat in ("*/exp8_best.pt", "*/teacher_best.pt"):
+        h = sorted((ROOT / TEACHER_DIR).glob(pat))
+        if h:
+            return str(h[0])
+    return None
+
+
+def jobs():
+    init, tck = nwpu_init(), teacher_ckpt()
+    J = []
+
+    # ---- stage 0: fine-tune the teacher on the target label space ---------
+    # Trained as a normal run: --distill_teacher is empty, so this is plain
+    # supervised training of the ResNet-50 itself.
+    J.append(("s0_teacher_aid", TEACHER_DIR, None,
+              AID + COMMON + ["--configs", "teacher", "--epochs", "120",
+                              "--lr", "0.003", "--seed", "42"]
+              + (["--init_weights", RSP_BACKBONE]
+                 if (ROOT / RSP_BACKBONE).is_file() else [])))
+
+    # ---- stage 1: uniform KD (lambda = 0, bitwise-equal to plain KD) ------
+    J.append(("s1_kd_uniform", "runs/ctkd/kd_uniform_s42", tck,
+              AID + COMMON + ["--configs", "exp13", "--epochs", "200",
+                              "--lr", "0.003", "--seed", "42",
+                              "--init_weights", init,
+                              "--distill_teacher", TEACHER,
+                              "--ctkd_lambda", "0.0"]))
+
+    # ---- stage 2: confusion targeting ------------------------------------
+    # lambda=1.0 dropped after lambda=0.5 measured 96.30 against uniform KD's
+    # 96.32 -- a -0.02 difference, i.e. confusion weighting has no effect here.
+    # Uniform KD itself only recovered 11 % of the teacher-student gap
+    # (+0.17, 0.55 sd, below the 1 sd bar), so there is no signal for the
+    # weighting to redistribute. A third point on a null mechanism is worth
+    # less than the open questions in the fallback tail.
+    for lam in ("0.5",):
+        J.append((f"s2_ctkd_lam{lam}", f"runs/ctkd/ctkd_lam{lam}_s42", tck,
+                  AID + COMMON + ["--configs", "exp13", "--epochs", "200",
+                                  "--lr", "0.003", "--seed", "42",
+                                  "--init_weights", init,
+                                  "--distill_teacher", TEACHER,
+                                  "--ctkd_lambda", lam]))
+
+    # ---- fallback tail: useful whatever CTKD does -------------------------
+    # The queue must never drain to idle. These two were stopped mid-flight to
+    # free the GPU for CTKD and remain genuinely open questions: both source
+    # checkpoints were themselves truncated (peaked at 116/120 and 106/120),
+    # and the target-side schedule was worth +2.30. They need no teacher, so
+    # they run even if stage 0 fails.
+    J.append(("z1_pretrain_nwpu_400", "runs/transfer/pretrain400_nwpu", None,
+              ["--data", "data/nwpu45", "--dataset", "nwpu",
+               "--train_ratio", "0.9"]
+              + COMMON + ["--configs", "exp8", "--epochs", "400",
+                          "--patience", "120", "--lr", "0.01",
+                          "--warmup_epochs", "5", "--seed", "42"]))
+    J.append(("z2_pretrain_aid_400", "runs/transfer/pretrain400_aid", None,
+              ["--data", "data/aid", "--dataset", "aid",
+               "--train_ratio", "0.9"]
+              + COMMON + ["--configs", "exp8", "--epochs", "400",
+                          "--patience", "120", "--lr", "0.01",
+                          "--warmup_epochs", "5", "--seed", "42"]))
+    return J
+
+
+def _wait(proc, save_dir, stall_minutes=30):
+    """Kill a run whose training.log stops advancing (see run_queue.py)."""
+    limit, last, changed = stall_minutes * 60, None, time.time()
+    while proc.poll() is None:
+        time.sleep(60)
+        logs = sorted(Path(save_dir).glob("*/training.log"))
+        st = max((f.stat().st_mtime for f in logs), default=None)
+        if st is not None and st != last:
+            last, changed = st, time.time()
+        if time.time() - changed > limit:
+            print(f"  STALLED {stall_minutes} min -- killing", flush=True)
+            proc.kill()
+            try:
+                proc.wait(timeout=60)
+            except subprocess.TimeoutExpired:
+                pass
+            return -9
+    return proc.returncode
+
+
+def result(sd):
+    d = ROOT / sd
+    if not d.is_dir():
+        return None
+    for rj in sorted(d.glob("*/results.json")):
+        try:
+            rs = json.loads(rj.read_text())["results"]
+            if rs:
+                return rs[0]
+        except (OSError, ValueError, KeyError):
+            continue
+    return None
+
+
+def summarize():
+    print(f"\n{'='*72}\n  CTKD schedule\n{'='*72}")
+    print(f"  {'stage':<22}{'top-1':>9}{'ep':>6}{'vs base':>10}")
+    print("  " + "-" * 58)
+    for tag, sd, _, _ in jobs():
+        r = result(sd)
+        if r:
+            d = ("" if tag.startswith("s0")
+                 else f"{r['best_val_acc'] - BASELINE:>+10.2f}")
+            print(f"  {tag:<22}{r['best_val_acc']:>9.2f}{r['best_epoch']:>6}{d}")
+        else:
+            print(f"  {tag:<22}{'pending':>9}")
+    print(f"\n  control: exp8 + NWPU pretrain = {BASELINE} +/- {BASELINE_SD} (n=3)")
+    print(f"  stage 1 must clear ~1 sd ({BASELINE_SD}) or the teacher is not "
+          f"transferring\n{'='*72}\n")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--summarize", action="store_true")
+    ap.add_argument("--retries", type=int, default=2)
+    a = ap.parse_args()
+    if a.summarize:
+        summarize()
+        return
+
+    for i, (tag, sd, needs_teacher, extra) in enumerate(jobs(), 1):
+        if result(sd):
+            print(f"  [{i}] {tag} already done")
+            continue
+        # stage 1+ need the stage-0 checkpoint, which only exists once stage 0
+        # has run -- so resolve it now rather than at queue-build time
+        if tag.startswith(("s1_", "s2_")):
+            tck = teacher_ckpt()
+            if not tck:
+                print(f"  [{i}] {tag}: no teacher checkpoint yet -- skipping "
+                      f"(rerun after stage 0 completes)")
+                continue
+            extra = extra + ["--distill_teacher_ckpt", tck]
+        d = ROOT / sd
+        for attempt in range(1, a.retries + 1):
+            d.mkdir(parents=True, exist_ok=True)
+            print(f"\n{'='*72}\n  [{i}] {tag}  attempt {attempt}"
+                  f"  {datetime.now():%d %b %H:%M:%S}\n{'='*72}", flush=True)
+            t0 = time.time()
+            with open(d / f"stdout_try{attempt}.txt", "w",
+                      encoding="utf-8") as fh:
+                p = subprocess.Popen(
+                    [PYTHON, "train_progressive.py", "--save_dir", str(d)]
+                    + extra, cwd=ROOT, stdout=fh, stderr=subprocess.STDOUT)
+                rc = _wait(p, d)
+            mins = (time.time() - t0) / 60
+            r = result(sd)
+            if rc == 0 and r:
+                print(f"  done in {mins:.0f} min -> {r['best_val_acc']:.2f}%",
+                      flush=True)
+                break
+            print(f"  FAILED rc={rc} after {mins:.0f} min", flush=True)
+            if attempt < a.retries:
+                time.sleep(120)
+        else:
+            print(f"  giving up on {tag}", flush=True)
+    summarize()
+
+
+if __name__ == "__main__":
+    main()

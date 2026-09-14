@@ -46,7 +46,7 @@ sys.stdout.reconfigure(encoding='utf-8')
 
 def build_model(config: str, num_classes: int, base_ch: int,
                 num_heads: int, C: int, dropout: float, img_size: int,
-                branch_drop: float = 0.0):
+                branch_drop: float = 0.0, asmp=None, asmp_dim: int = 128):
     if config == 'baseline':
         from rtdnet_slim import RTDNetClassifier
         return RTDNetClassifier(num_classes=num_classes, base_ch=base_ch,
@@ -99,7 +99,7 @@ def build_model(config: str, num_classes: int, base_ch: int,
             feat_spatial=(h32, w32),
             lfg_spatial=(h16, w16)
         )
-    elif config in ('exp8', 'exp9', 'exp10'):
+    elif config in ('exp8', 'exp9', 'exp10', 'exp12', 'exp13'):
         from rtdnet_v8 import RTDNetV8
         # exp8 keeps exp4's width; exp9 widens to spend the parameters freed by
         # the restructuring, landing on exp4's 5.0 M budget for a matched-size
@@ -107,11 +107,27 @@ def build_model(config: str, num_classes: int, base_ch: int,
         # exp10 is exp8 plus BS-LEM (branch-stochastic masking); identical
         # parameter count and zero inference cost, so it is only a
         # training-time change.
+        # exp12 is exp8 plus ASMP (rotation-invariant spatial moment pooling),
+        # which keeps the geometry CheapTwoScalePool discards. See asmp.py.
+        # exp13 is exp8 VERBATIM -- the architecture is unchanged and the whole
+        # difference is the CTKD training objective (see distill.py), so exp8's
+        # 96.15 +/- 0.31 stays the control.
         return RTDNetV8(num_classes=num_classes,
                         base_ch=(44 if config == 'exp9' else base_ch),
                         num_heads=num_heads, C=C, dropout=dropout,
                         feat_hw=max(1, img_size // 32),
-                        branch_drop=(branch_drop if config == 'exp10' else 0.0))
+                        branch_drop=(branch_drop if config == 'exp10' else 0.0),
+                        asmp=(asmp if config == 'exp12' else None),
+                        asmp_dim=asmp_dim)
+    elif config == 'teacher':
+        # Stage 0 of CTKD: the distillation teacher, trained as an ordinary
+        # classifier so it acquires a head over the target label space.
+        # Distillation needs teacher LOGITS, and a randomly-initialised head
+        # produces noise -- the CTKD smoke test reached only 6-12 % that way.
+        from distill import build_teacher
+        import os as _os
+        return build_teacher(_os.environ.get('TEACHER_ARCH', 'resnet50'),
+                             num_classes, imagenet_init=True)
     else:
         raise ValueError(f'Unknown config: {config}')
 
@@ -129,10 +145,19 @@ CONFIG_DESC = {
     'exp9': 'RTDNet V8 @base44 (~5.1 M): same, widened to the exp4 budget',
     'exp10': 'RTDNet V8 + BS-LEM: branch-stochastic masking over the C '
              'block-diagonal LEM paths (train-time only, 0 inference cost)',
+    'exp12': 'RTDNet V8 + ASMP: rotation-invariant spatial moment pooling '
+             '(radial offset, spread, anisotropy) -- keeps the geometry that '
+             'global pooling discards',
+    'exp13': 'RTDNet V8 + CTKD: distillation from a frozen MillionAID/ImageNet '
+             'teacher, KD weighted by the student confusion matrix '
+             '(architecture identical to exp8)',
+    'teacher': 'CTKD stage 0: the distillation teacher itself (ResNet-50), '
+               'fine-tuned on the target label space',
 }
 
 ALL_CONFIGS = ['baseline', 'exp1', 'exp2', 'exp3', 'exp4', 'exp5', 'exp6',
-               'exp7', 'exp8', 'exp9', 'exp10']
+               'exp7', 'exp8', 'exp9', 'exp10', 'exp12', 'exp13',
+               'teacher']
 
 
 # ─── Data loading ─────────────────────────────────────────────────────────────
@@ -252,7 +277,8 @@ def topk_acc(output, target, topk=(1,)):
 
 
 def train_epoch(model, loader, criterion, optimizer, scaler,
-                ema, device, logger, ep, log_every=20):
+                ema, device, logger, ep, log_every=20,
+                teacher=None, ctkd=None, tracker=None):
     model.train()
     lm, am = AverageMeter(), AverageMeter()
     for step, (imgs, labels) in enumerate(loader):
@@ -261,7 +287,20 @@ def train_epoch(model, loader, criterion, optimizer, scaler,
 
         with autocast(device_type=device.type, enabled=scaler is not None):
             logits = model(imgs)
-            loss   = criterion(logits, labels)
+            if teacher is not None:
+                assert ctkd is not None, "teacher given without a CTKD loss"
+                # Teacher sees the same augmented batch. no_grad keeps it out
+                # of the graph entirely -- it is frozen and in eval mode, so
+                # its BatchNorm statistics never drift either.
+                with torch.no_grad():
+                    t_logits = teacher(imgs)
+                loss = ctkd(logits, t_logits.detach(), labels,
+                            tracker.weights if tracker is not None else None)
+            else:
+                loss = criterion(logits, labels)
+
+        if tracker is not None:
+            tracker.update(logits.detach(), labels)
 
         optimizer.zero_grad()
         if scaler:
@@ -311,7 +350,7 @@ def validate(model, loader, criterion, device, use_tta=False):
 # ─── Single experiment ────────────────────────────────────────────────────────
 
 def run_experiment(config, args, train_loader, val_loader,
-                   num_classes, save_dir, logger, device):
+                   num_classes, save_dir, logger, device, class_names=None):
     logger.info(f'\n{"="*72}')
     logger.info(f'  Config : {config}')
     logger.info(f'  Desc   : {CONFIG_DESC[config]}')
@@ -319,7 +358,12 @@ def run_experiment(config, args, train_loader, val_loader,
 
     model = build_model(config, num_classes, args.base_ch,
                     args.num_heads, args.C, args.dropout,
-                    args.img_size, args.branch_drop).to(device)
+                    args.img_size, args.branch_drop,
+                    args.asmp, args.asmp_dim).to(device)
+    if config == 'exp12':
+        logger.info(f'  ASMP         : {args.asmp}  dim={args.asmp_dim}  '
+                    f'(rotation-invariant spatial moments; moments are '
+                    f'parameter-free)')
     if config == 'exp10':
         logger.info(f'  Branch drop  : {args.branch_drop}  (BS-LEM active on '
                     f'lem1/lem2/lem3; zero inference cost)')
@@ -337,6 +381,23 @@ def run_experiment(config, args, train_loader, val_loader,
 
     criterion = LabelSmoothingLoss(num_classes=num_classes,
                                    smoothing=args.label_smoothing)
+
+    # ── CTKD: distillation from a frozen teacher, weighted by the student's
+    #    own confusion. ctkd_lambda = 0 is uniform KD exactly (see distill.py).
+    teacher = ctkd = tracker = None
+    if args.distill_teacher:
+        from distill import load_teacher, CTKDLoss, ConfusionTracker
+        teacher = load_teacher(args.distill_teacher, num_classes,
+                               checkpoint=args.distill_teacher_ckpt or None,
+                               device=device)
+        ctkd = CTKDLoss(criterion, alpha=args.distill_alpha,
+                        T=args.distill_T, lam=args.ctkd_lambda)
+        tracker = ConfusionTracker(num_classes, device=device)
+        tp = sum(p.numel() for p in teacher.parameters())
+        logger.info(f'  Distill      : teacher={args.distill_teacher} '
+                    f'({tp/1e6:.2f} M, frozen)  alpha={args.distill_alpha} '
+                    f'T={args.distill_T}  ctkd_lambda={args.ctkd_lambda}'
+                    f'{"  (= uniform KD)" if args.ctkd_lambda == 0 else ""}')
 
     optimizer = optim.SGD(model.parameters(), lr=args.lr,
                           momentum=args.momentum,
@@ -364,7 +425,15 @@ def run_experiment(config, args, train_loader, val_loader,
         # classifier is skipped because the source task has a different class
         # count, so it stays randomly initialised.
         ckpt = torch.load(args.init_weights, map_location=device)
-        src  = ckpt.get('model_state', ckpt)
+        # Accept our own checkpoints ('model_state') and third-party ones:
+        # RSP's MillionAID weights use 'model', timm/mmcv use 'state_dict'.
+        src = ckpt
+        for k in ('model_state', 'model', 'state_dict'):
+            if isinstance(ckpt, dict) and k in ckpt:
+                src = ckpt[k]
+                break
+        src = {k.replace('module.', '').replace('backbone.', ''): v
+               for k, v in src.items()}
         tgt  = model.state_dict()
         keep = {k: v for k, v in src.items()
                 if k in tgt and tgt[k].shape == v.shape and not k.startswith('fc.')}
@@ -390,7 +459,22 @@ def run_experiment(config, args, train_loader, val_loader,
     for ep in range(start_epoch, args.epochs + 1):
         t0 = time.time()
         tr_loss, tr_acc = train_epoch(model, train_loader, criterion,
-                                      optimizer, scaler, ema, device, logger, ep)
+                                      optimizer, scaler, ema, device, logger, ep,
+                                      teacher=teacher, ctkd=ctkd,
+                                      tracker=tracker)
+
+        if tracker is not None:
+            # Fold this epoch's confusion into next epoch's weights. Once per
+            # epoch, not per step: 78 batches is far too few for a stable
+            # per-step estimate, and per-step weights would couple to batch
+            # composition rather than to genuine class confusability.
+            w = tracker.finalise(args.ctkd_lambda)
+            if ep % 20 == 0 and args.ctkd_lambda > 0:
+                top = torch.topk(w, 3)
+                names = ', '.join(
+                    f'{class_names[i] if class_names else i}={w[i]:.2f}'
+                    for i in top.indices.tolist())
+                logger.info(f'   [CTKD] most-weighted classes: {names}')
 
         use_ema_this_epoch = bool(ema is not None and ep >= args.ema_warmup_epochs)
         if use_ema_this_epoch:
@@ -527,6 +611,29 @@ def main():
                         'whole block-diagonal LEM paths during training; '
                         'inactive at eval, so inference cost and parameter '
                         'count are unchanged. 0.0 == plain RepLEM.')
+    p.add_argument('--asmp', choices=['32', '32+16'], default=None,
+                   help="exp12 only: where to attach ASMP. '32' reads the aph "
+                        "output (/32); '32+16' adds a second head on the lem3 "
+                        "output (/16, 4x the positions so less noisy second "
+                        "moments). Omit for plain exp8.")
+    p.add_argument('--asmp_dim', type=int, default=128,
+                   help='exp12 only: ASMP projection width per attachment '
+                        'point. The moments themselves are parameter-free.')
+    p.add_argument('--distill_teacher', type=str, default='',
+                   help="exp13: frozen teacher, e.g. resnet50 / rsp_resnet50 / "
+                        "swin_t. Empty disables distillation entirely.")
+    p.add_argument('--distill_teacher_ckpt', type=str, default='',
+                   help='Fine-tuned teacher checkpoint. Required in practice: '
+                        'the teacher needs a head over the target label space.')
+    p.add_argument('--distill_alpha', type=float, default=0.7,
+                   help='Weight on the KD term; 1-alpha goes to cross-entropy.')
+    p.add_argument('--distill_T', type=float, default=4.0,
+                   help='Distillation temperature.')
+    p.add_argument('--ctkd_lambda', type=float, default=0.0,
+                   help='Confusion targeting strength. 0 == uniform KD '
+                        'EXACTLY (verified bitwise in distill.py). Weights are '
+                        'renormalised to mean 1, so this moves KD weight '
+                        'between classes without changing the total.')
     p.add_argument('--ema', choices=['on', 'off', 'legacy'],
                    default='legacy',
                    help="EMA policy. 'legacy' = EMA for exp7 only, which "
@@ -591,7 +698,7 @@ def main():
     results = []
     for config in args.configs:
         r = run_experiment(config, args, train_loader, val_loader,
-                           num_classes, save_dir, logger, device)
+                           num_classes, save_dir, logger, device, class_names)
         results.append(r)
 
     # ── Summary table ─────────────────────────────────────────────────────────
