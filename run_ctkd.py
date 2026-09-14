@@ -47,6 +47,11 @@ COMMON = ["--img_size", "224", "--batch_size", "64", "--patience", "60",
           "--ema", "off", "--num_workers", "4"]
 
 TEACHER_DIR = "runs/ctkd/teacher_aid"
+# Each z3 job re-runs a protocol whose reported number came from a 120-epoch
+# source checkpoint, so each must be scored against its own baseline -- not
+# against AID 50 %.
+PROTO_BASE = {"z3_aid50_p400": 96.15, "z3_aid20_p400": 94.08,
+              "z3_nwpu20_p400": 91.87, "z3_nwpu10_p400": 87.58}
 BASELINE = 96.15          # exp8 + NWPU pretrain, AID 50/50, 3 seeds
 BASELINE_SD = 0.31
 
@@ -120,6 +125,55 @@ def jobs():
               + COMMON + ["--configs", "exp8", "--epochs", "400",
                           "--patience", "120", "--lr", "0.01",
                           "--warmup_epochs", "5", "--seed", "42"]))
+    # ---- stage z3: does the better SOURCE checkpoint transfer? -----------
+    # The whole point of z1/z2. Every headline number in the paper was
+    # fine-tuned from a 120-epoch pretrain that peaked at 116/120 (NWPU) and
+    # 106/120 (AID) -- truncated on the source side. z1/z2 rebuild both at
+    # 400 epochs; these re-run the four reported protocols from them, so the
+    # only thing that changed is the quality of the initialisation.
+    #
+    # Recipes are copied verbatim from the runs that produced the baselines
+    # (run_benchmarks.py for AID, run_queue.py stage 6/7 for NWPU) so the
+    # comparison is controlled: AID peaks near epoch 170-195 at any schedule
+    # length, so it stays at 200 ep; NWPU is schedule-limited and gets 800.
+    #
+    # These appear only once their init checkpoint exists, so the supervisor
+    # picks them up on the pass after z1/z2 finish. Ordered cheap-and-decisive
+    # first: aid50 reads against a 3-seed baseline in under an hour, nwpu10 is
+    # the weakest protocol and the biggest opportunity.
+    # Gate on the pretrain having FINISHED, not on the checkpoint existing:
+    # exp8_best.pt is rewritten at every new best, so a bare glob matches a
+    # half-trained checkpoint from a run still in flight. results.json is only
+    # written at the end, so it is the honest completion signal.
+    def done_ckpt(d):
+        hits = sorted(ROOT.glob(f"{d}/*/exp8_best.pt"))
+        return str(hits[0]) if (hits and result(d)) else None
+
+    n4 = done_ckpt("runs/transfer/pretrain400_nwpu")
+    a4 = done_ckpt("runs/transfer/pretrain400_aid")
+    AID200 = ["--configs", "exp8", "--epochs", "200", "--patience", "60",
+              "--lr", "0.003", "--seed", "42"]
+    NWPU800 = ["--configs", "exp8", "--epochs", "800", "--patience", "200",
+               "--lr", "0.003", "--seed", "42"]
+    if n4:
+        J.append(("z3_aid50_p400", "runs/p400/aid50_s42", None,
+                  ["--data", "data/aid", "--dataset", "aid",
+                   "--train_ratio", "0.5"] + COMMON + AID200
+                  + ["--init_weights", n4]))
+    if a4:
+        J.append(("z3_nwpu10_p400", "runs/p400/nwpu10_s42", None,
+                  ["--data", "data/nwpu45", "--dataset", "nwpu",
+                   "--train_ratio", "0.1"] + COMMON + NWPU800
+                  + ["--init_weights", a4]))
+        J.append(("z3_nwpu20_p400", "runs/p400/nwpu20_s42", None,
+                  ["--data", "data/nwpu45", "--dataset", "nwpu",
+                   "--train_ratio", "0.2"] + COMMON + NWPU800
+                  + ["--init_weights", a4]))
+    if n4:
+        J.append(("z3_aid20_p400", "runs/p400/aid20_s42", None,
+                  ["--data", "data/aid", "--dataset", "aid",
+                   "--train_ratio", "0.2"] + COMMON + AID200
+                  + ["--init_weights", n4]))
     return J
 
 
@@ -164,8 +218,8 @@ def summarize():
     for tag, sd, _, _ in jobs():
         r = result(sd)
         if r:
-            d = ("" if tag.startswith("s0")
-                 else f"{r['best_val_acc'] - BASELINE:>+10.2f}")
+            d = ("" if tag.startswith(("s0", "z1", "z2")) else
+                 f"{r['best_val_acc'] - PROTO_BASE.get(tag, BASELINE):>+10.2f}")
             print(f"  {tag:<22}{r['best_val_acc']:>9.2f}{r['best_epoch']:>6}{d}")
         else:
             print(f"  {tag:<22}{'pending':>9}")
