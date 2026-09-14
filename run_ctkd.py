@@ -50,7 +50,8 @@ TEACHER_DIR = "runs/ctkd/teacher_aid"
 # Each z3 job re-runs a protocol whose reported number came from a 120-epoch
 # source checkpoint, so each must be scored against its own baseline -- not
 # against AID 50 %.
-PROTO_BASE = {"z3_aid50_p400": 96.15, "z3_aid20_p400": 94.08,
+PROTO_BASE = {"z3_aid50_p400": 96.15,
+              "z4_aid50_p400_s1337": 96.15, "z4_aid50_p400_s2024": 96.15, "z3_aid20_p400": 94.08,
               "z3_nwpu20_p400": 91.87, "z3_nwpu10_p400": 87.58}
 BASELINE = 96.15          # exp8 + NWPU pretrain, AID 50/50, 3 seeds
 BASELINE_SD = 0.31
@@ -174,6 +175,39 @@ def jobs():
                   ["--data", "data/aid", "--dataset", "aid",
                    "--train_ratio", "0.2"] + COMMON + AID200
                   + ["--init_weights", n4]))
+    # ---- stage z4: confirm the z3 AID gain with the remaining seeds -------
+    # z3_aid50_p400 measured 97.10 against a 96.15 +/- 0.31 three-seed
+    # baseline: +0.95, or 3.06 sd, and it peaked at 185/200 so it is not a
+    # truncation artefact. That is the first change to clear the noise floor
+    # since the schedule finding, and the only one that is architecture-free
+    # on BOTH sides. A single seed is not reportable, so seeds 1337 and 2024
+    # run before anything else is attempted.
+    if n4:
+        for seed in ("1337", "2024"):
+            J.append((f"z4_aid50_p400_s{seed}", f"runs/p400/aid50_s{seed}",
+                      None,
+                      ["--data", "data/aid", "--dataset", "aid",
+                       "--train_ratio", "0.5"] + COMMON
+                      + ["--configs", "exp8", "--epochs", "200",
+                         "--patience", "60", "--lr", "0.003", "--seed", seed,
+                         "--init_weights", n4]))
+
+    # ---- stage z5: the source checkpoint is STILL truncated ---------------
+    # The chain is now measured end to end: a +1.14 better NWPU pretrain
+    # produced a +0.95 better AID result, so source quality transfers at
+    # roughly 0.8x. And the 400-epoch NWPU pretrain peaked at 392/400 -- 98 %
+    # of schedule, the same truncation signature that justified rebuilding it
+    # from 120 in the first place. The AID pretrain peaked at 338/400 and has
+    # converged, so only NWPU gets a longer run.
+    # ~18.5 h. Queued last because it is the most expensive job in the
+    # project, and it is only worth that because the transfer is no longer a
+    # hypothesis.
+    J.append(("z5_pretrain_nwpu_800", "runs/transfer/pretrain800_nwpu", None,
+              ["--data", "data/nwpu45", "--dataset", "nwpu",
+               "--train_ratio", "0.9"]
+              + COMMON + ["--configs", "exp8", "--epochs", "800",
+                          "--patience", "200", "--lr", "0.01",
+                          "--warmup_epochs", "5", "--seed", "42"]))
     return J
 
 
