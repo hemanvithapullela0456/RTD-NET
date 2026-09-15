@@ -52,7 +52,9 @@ TEACHER_DIR = "runs/ctkd/teacher_aid"
 # against AID 50 %.
 PROTO_BASE = {"z3_aid50_p400": 96.15,
               "z4_aid50_p400_s1337": 96.15, "z4_aid50_p400_s2024": 96.15, "z3_aid20_p400": 94.08,
-              "z3_nwpu20_p400": 91.87, "z3_nwpu10_p400": 87.58}
+              "z3_nwpu20_p400": 91.87, "z3_nwpu10_p400": 87.58,
+              "z6_nwpu10_p400_s1337": 87.58, "z6_nwpu10_p400_s2024": 87.58,
+              "z6_nwpu20_p400_s1337": 91.87, "z6_nwpu20_p400_s2024": 91.87}
 BASELINE = 96.15          # exp8 + NWPU pretrain, AID 50/50, 3 seeds
 BASELINE_SD = 0.31
 
@@ -208,6 +210,25 @@ def jobs():
               + COMMON + ["--configs", "exp8", "--epochs", "800",
                           "--patience", "200", "--lr", "0.01",
                           "--warmup_epochs", "5", "--seed", "42"]))
+    # ---- stage z6: confirmation seeds for the two NWPU protocols ----------
+    # AID 50 % is now three-seed (96.89 +/- 0.18 against 96.15 +/- 0.31).
+    # NWPU 10 %, NWPU 20 % and AID 20 % are still single-seed and therefore
+    # not reportable. The NWPU pair is queued here and the AID 20 % pair is
+    # NOT, deliberately: z5 rebuilds the NWPU pretrain, which is the source
+    # for both AID protocols, so re-running AID now risks being superseded
+    # the moment z5 lands. NWPU initialises from the AID pretrain, which
+    # converged at 338/400 and is not being rebuilt -- so these seeds are
+    # final whatever z5 does.
+    if a4:
+        for ratio, tag in (("0.1", "nwpu10"), ("0.2", "nwpu20")):
+            for seed in ("1337", "2024"):
+                J.append((f"z6_{tag}_p400_s{seed}",
+                          f"runs/p400/{tag}_s{seed}", None,
+                          ["--data", "data/nwpu45", "--dataset", "nwpu",
+                           "--train_ratio", ratio] + COMMON
+                          + ["--configs", "exp8", "--epochs", "800",
+                             "--patience", "200", "--lr", "0.003",
+                             "--seed", seed, "--init_weights", a4]))
     return J
 
 
