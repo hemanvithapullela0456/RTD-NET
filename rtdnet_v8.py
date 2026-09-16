@@ -160,9 +160,28 @@ class RTDNetV8(nn.Module):
 
     def __init__(self, num_classes=30, base_ch=32, num_heads=4, C=16,
                  dropout=0.3, feat_hw=7, cell_dim=128, ds_aspp=True,
-                 branch_drop=0.0, asmp=None, asmp_dim=128):
+                 branch_drop=0.0, asmp=None, asmp_dim=128, last_stride=2):
         super().__init__()
         b = base_ch
+
+        # last_stride=1 keeps the head at /16 (14x14 at 224 px) instead of /32
+        # (7x7). Stride is not a parameter, so the parameter count and every
+        # tensor SHAPE are unchanged -- exp8 checkpoints load into this variant
+        # untouched, and the comparison is purely about where the computation
+        # happens.
+        #
+        # Why: two ECTB blocks, 38.6 % of the model, currently attend over 49
+        # tokens. At /16 the same weights cover 196. The measured hint is
+        # ASMP's own ablation -- /32+16 scored 96.00 against /32-only's 95.78,
+        # +0.22 purely from adding 14x14 positions, in this exact pretrained
+        # regime. The error structure agrees: palace<->church (172 errors on
+        # NWPU) separates on local structure, which a /32 collapse destroys.
+        # Cost is 0.358 -> 0.641 GFLOPs and +15 % CPU latency; still far under
+        # LGLMNet's 1.08 at a comparable size.
+        assert last_stride in (1, 2), f"bad last_stride: {last_stride}"
+        self.last_stride = last_stride
+        if last_stride == 1:
+            feat_hw = feat_hw * 2      # the head now sees twice the map
 
         # branch_drop > 0 swaps in BS-LEM (branch-level stochastic masking over
         # the C block-diagonal paths; see gelem.py). At 0 this is RepLEM
@@ -185,7 +204,7 @@ class RTDNetV8(nn.Module):
         self.lem2  = lem(b*4, b*4)
         self.conv4 = ConvBNSiLU(b*4, b*8,  3, stride=2)
         self.lem3  = lem(b*8, b*8)
-        self.conv5 = DSConvBNSiLU(b*8, b*16, stride=2)
+        self.conv5 = DSConvBNSiLU(b*8, b*16, stride=last_stride)
 
         ectb_ch    = b * 16
         safe_heads = num_heads

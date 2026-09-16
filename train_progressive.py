@@ -99,7 +99,7 @@ def build_model(config: str, num_classes: int, base_ch: int,
             feat_spatial=(h32, w32),
             lfg_spatial=(h16, w16)
         )
-    elif config in ('exp8', 'exp9', 'exp10', 'exp12', 'exp13'):
+    elif config in ('exp8', 'exp9', 'exp10', 'exp12', 'exp13', 'exp14'):
         from rtdnet_v8 import RTDNetV8
         # exp8 keeps exp4's width; exp9 widens to spend the parameters freed by
         # the restructuring, landing on exp4's 5.0 M budget for a matched-size
@@ -118,7 +118,13 @@ def build_model(config: str, num_classes: int, base_ch: int,
                         feat_hw=max(1, img_size // 32),
                         branch_drop=(branch_drop if config == 'exp10' else 0.0),
                         asmp=(asmp if config == 'exp12' else None),
-                        asmp_dim=asmp_dim)
+                        asmp_dim=asmp_dim,
+                        # exp14 runs the head at /16 rather than /32. Stride is
+                        # not a parameter, so this is exp8's parameter count and
+                        # exp8's tensor shapes exactly -- exp8 checkpoints load
+                        # with strict=True, which makes it a clean controlled
+                        # comparison and lets it reuse every existing pretrain.
+                        last_stride=(1 if config == 'exp14' else 2))
     elif config == 'teacher':
         # Stage 0 of CTKD: the distillation teacher, trained as an ordinary
         # classifier so it acquires a head over the target label space.
@@ -148,6 +154,9 @@ CONFIG_DESC = {
     'exp12': 'RTDNet V8 + ASMP: rotation-invariant spatial moment pooling '
              '(radial offset, spread, anisotropy) -- keeps the geometry that '
              'global pooling discards',
+    'exp14': 'RTDNet V8 with the head at /16 (conv5 stride 1): same 2.737 M '
+             'parameters, 0.641 vs 0.358 GFLOPs, ECTB attends over 196 tokens '
+             'instead of 49, ASPP recovers its intended (2,4) dilations',
     'exp13': 'RTDNet V8 + CTKD: distillation from a frozen MillionAID/ImageNet '
              'teacher, KD weighted by the student confusion matrix '
              '(architecture identical to exp8)',
@@ -156,7 +165,7 @@ CONFIG_DESC = {
 }
 
 ALL_CONFIGS = ['baseline', 'exp1', 'exp2', 'exp3', 'exp4', 'exp5', 'exp6',
-               'exp7', 'exp8', 'exp9', 'exp10', 'exp12', 'exp13',
+               'exp7', 'exp8', 'exp9', 'exp10', 'exp12', 'exp13', 'exp14',
                'teacher']
 
 

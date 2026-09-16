@@ -51,6 +51,8 @@ TEACHER_DIR = "runs/ctkd/teacher_aid"
 # source checkpoint, so each must be scored against its own baseline -- not
 # against AID 50 %.
 PROTO_BASE = {"z3_aid50_p400": 96.15,
+              "a1_exp14_aid50_s42": 96.89, "a1_exp14_aid50_s1337": 96.89,
+              "a1_exp14_aid50_s2024": 96.89,
               "z4_aid50_p400_s1337": 96.15, "z4_aid50_p400_s2024": 96.15, "z3_aid20_p400": 94.08,
               "z3_nwpu20_p400": 91.87, "z3_nwpu10_p400": 87.58,
               "z6_nwpu10_p400_s1337": 87.58, "z6_nwpu10_p400_s2024": 87.58,
@@ -210,6 +212,33 @@ def jobs():
               + COMMON + ["--configs", "exp8", "--epochs", "800",
                           "--patience", "200", "--lr", "0.01",
                           "--warmup_epochs", "5", "--seed", "42"]))
+    # ---- stage a1: the architecture test, /16 head vs /32 -----------------
+    # Placed AHEAD of z6 deliberately. The architecture decision is on the
+    # critical path -- it determines which model gets the 2-4 day ImageNet
+    # pretrain -- whereas z6 confirms exp8 numbers that may not end up as the
+    # headline. Pretraining the wrong architecture wastes days; confirming
+    # exp8 late wastes nothing.
+    #
+    # Controlled against exp8's 96.89 +/- 0.18: same init (the 400-epoch NWPU
+    # pretrain), same protocol, same recipe, same seeds. exp14 is exp8 with
+    # conv5 stride 1, so the parameter count and every tensor shape are
+    # identical and the exp8 checkpoint loads with strict=True.
+    #
+    # CAVEAT worth stating before the numbers land: the init was pretrained at
+    # /32, so exp14 fine-tunes at a feature resolution its initialisation never
+    # saw. That biases this test AGAINST exp14. A win here is therefore strong
+    # evidence; a marginal result would justify re-pretraining at /16 before
+    # concluding anything.
+    if n4:
+        for seed in ("42", "1337", "2024"):
+            J.append((f"a1_exp14_aid50_s{seed}", f"runs/arch/exp14_aid50_s{seed}",
+                      None,
+                      ["--data", "data/aid", "--dataset", "aid",
+                       "--train_ratio", "0.5"] + COMMON
+                      + ["--configs", "exp14", "--epochs", "200",
+                         "--patience", "60", "--lr", "0.003", "--seed", seed,
+                         "--init_weights", n4]))
+
     # ---- stage z6: confirmation seeds for the two NWPU protocols ----------
     # AID 50 % is now three-seed (96.89 +/- 0.18 against 96.15 +/- 0.31).
     # NWPU 10 %, NWPU 20 % and AID 20 % are still single-seed and therefore
