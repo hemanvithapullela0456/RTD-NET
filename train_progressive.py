@@ -690,16 +690,40 @@ def main():
         logger.error(f'Dataset directory not found: {args.data}')
         sys.exit(1)
 
-    tmp_ds      = datasets.ImageFolder(args.data)
-    num_classes = args.num_classes or len(tmp_ds.classes)
-    del tmp_ds
-    logger.info(f'  Classes : {num_classes}')
+    # ImageNet arrives as parquet shards rather than an ImageFolder tree --
+    # 1.28 M loose JPEGs would be unusable on NTFS -- so detect that layout and
+    # route to the parquet reader. It uses the dataset's own train/val split,
+    # so --train_ratio does not apply and is ignored with a warning rather than
+    # silently doing something different from what the command line says.
+    import glob as _glob
+    parquet_root = bool(_glob.glob(os.path.join(args.data, 'train-*.parquet')))
 
-    train_loader, val_loader, class_names = get_dataloaders_strong(
-        root=args.data, train_ratio=args.train_ratio,
-        image_size=args.img_size, batch_size=args.batch_size,
-        num_workers=args.num_workers, seed=args.seed,
-        num_classes=num_classes)
+    if parquet_root:
+        from imagenet_parquet import get_dataloaders_parquet
+        num_classes = args.num_classes or 1000
+        logger.info(f'  Classes : {num_classes}  (parquet shards)')
+        if abs(args.train_ratio - 0.5) > 1e-9:
+            logger.warning(f'  --train_ratio {args.train_ratio} ignored: '
+                           f'parquet datasets carry their own train/val split')
+        collator = MixupCutMixCollator(
+            mixup_alpha=0.4, cutmix_alpha=1.0, cutmix_prob=0.5,
+            mixup_prob=0.5, num_classes=num_classes)
+        train_loader, val_loader, _sampler = get_dataloaders_parquet(
+            root=args.data, image_size=args.img_size,
+            batch_size=args.batch_size, num_workers=args.num_workers,
+            seed=args.seed, collator=collator)
+        class_names = [str(i) for i in range(num_classes)]
+    else:
+        tmp_ds      = datasets.ImageFolder(args.data)
+        num_classes = args.num_classes or len(tmp_ds.classes)
+        del tmp_ds
+        logger.info(f'  Classes : {num_classes}')
+
+        train_loader, val_loader, class_names = get_dataloaders_strong(
+            root=args.data, train_ratio=args.train_ratio,
+            image_size=args.img_size, batch_size=args.batch_size,
+            num_workers=args.num_workers, seed=args.seed,
+            num_classes=num_classes)
 
     logger.info(f'  Train batches : {len(train_loader)}')
     logger.info(f'  Val   batches : {len(val_loader)}')
