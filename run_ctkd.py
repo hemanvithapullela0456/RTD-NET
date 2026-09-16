@@ -26,6 +26,7 @@ Usage:
 
 import argparse
 import json
+import os
 import subprocess
 import time
 from datetime import datetime
@@ -34,6 +35,10 @@ from pathlib import Path
 PYTHON = r"C:\ProgramData\anaconda3\python.exe"
 ROOT = Path(__file__).parent
 TEACHER = "resnet50"
+# Which architecture gets the multi-day ImageNet pretrain. Set to "exp14"
+# if the /16 head clears exp8's 96.89 +/- 0.18; exp8 is the safe default
+# so the queue never stalls waiting on that verdict.
+ARCH = "exp8"
 # MillionAID-pretrained backbone from RSP (TGRS'22), 318/320 tensors match
 # torchvision ResNet-50. Deliberately the PRETRAINED backbone, not RSP's
 # AID/NWPU task checkpoints: those were fine-tuned on the authors' own
@@ -238,6 +243,35 @@ def jobs():
                       + ["--configs", "exp14", "--epochs", "200",
                          "--patience", "60", "--lr", "0.003", "--seed", seed,
                          "--init_weights", n4]))
+
+    # ---- stage in1: ImageNet pretraining -- the decisive experiment -------
+    # Ahead of z6 because it is the longest pole and the one that decides the
+    # venue. z6 confirms exp8's RS-pretrained NWPU numbers, which stay valuable
+    # as the in-domain arm of the comparison but are not on the critical path.
+    #
+    # The corpus is the last uncontrolled variable: both competitors initialise
+    # from ImageNet-1k (verified from their own papers) while we use ~31 K
+    # in-domain images. Matching them makes the architecture the only remaining
+    # difference. The bar to clear is NWPU 10 % >= 91.9, which is where
+    # BiMobileNet k=1 sits at 2.52 M -- essentially our size.
+    #
+    # 224 px, not a cheaper progressive-resize schedule: below 224 the /32 map
+    # drops to 6x6 or less and LiteASPP's size-aware cap changes the dilations,
+    # so the pretrain would run a different ASPP configuration from the
+    # fine-tune. 60 epochs x 1.28 M = 77 M image presentations, roughly 7x the
+    # 400-epoch NWPU pretrain that was worth +0.74.
+    #
+    # --configs is set from ARCH so the exp14 verdict can redirect this to the
+    # winning architecture before it starts, without touching anything else.
+    IMAGENET = r"G:\imagenet1k_256_shuf"
+    if os.path.isdir(IMAGENET):
+        J.append(("in1_pretrain_imagenet",
+                  f"runs/imagenet/pretrain_{ARCH}", None,
+                  ["--data", IMAGENET, "--dataset", "imagenet"]
+                  + COMMON + ["--configs", ARCH, "--epochs", "60",
+                              "--patience", "60", "--lr", "0.01",
+                              "--warmup_epochs", "5", "--seed", "42",
+                              "--num_classes", "1000"]))
 
     # ---- stage z6: confirmation seeds for the two NWPU protocols ----------
     # AID 50 % is now three-seed (96.89 +/- 0.18 against 96.15 +/- 0.31).
