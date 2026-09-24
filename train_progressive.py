@@ -26,7 +26,7 @@ Resume / compare against existing exp2:
 import os, sys, time, json, logging, argparse
 from pathlib import Path
 from datetime import datetime
-
+import sys
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -41,11 +41,12 @@ from augmentations import (MixupCutMixCollator, LabelSmoothingLoss,
 from PIL import ImageFile
 ImageFile.LOAD_TRUNCATED_IMAGES = True
 
-
+sys.stdout.reconfigure(encoding='utf-8')
 # ─── Model registry ───────────────────────────────────────────────────────────
 
 def build_model(config: str, num_classes: int, base_ch: int,
-                num_heads: int, C: int, dropout: float):
+                num_heads: int, C: int, dropout: float, img_size: int,
+                branch_drop: float = 0.0, asmp=None, asmp_dim: int = 128):
     if config == 'baseline':
         from rtdnet_slim import RTDNetClassifier
         return RTDNetClassifier(num_classes=num_classes, base_ch=base_ch,
@@ -74,6 +75,65 @@ def build_model(config: str, num_classes: int, base_ch: int,
         from rtdnet_v5 import RTDNetV5
         return RTDNetV5(num_classes=num_classes, base_ch=base_ch,
                         num_heads=num_heads, C=C, dropout=dropout)
+    elif config == 'exp7':
+        from rtdnet_v7 import RTDNetV7
+
+        h = w = img_size
+
+        # compute /16
+        h16, w16 = h, w
+        for _ in range(4):
+            h16 = (h16 + 1) // 2
+            w16 = (w16 + 1) // 2
+
+        # compute /32
+        h32 = (h16 + 1) // 2
+        w32 = (w16 + 1) // 2
+
+        return RTDNetV7(
+            num_classes=num_classes,
+            base_ch=base_ch,
+            num_heads=num_heads,
+            C=C,
+            dropout=dropout,
+            feat_spatial=(h32, w32),
+            lfg_spatial=(h16, w16)
+        )
+    elif config in ('exp8', 'exp9', 'exp10', 'exp12', 'exp13', 'exp14'):
+        from rtdnet_v8 import RTDNetV8
+        # exp8 keeps exp4's width; exp9 widens to spend the parameters freed by
+        # the restructuring, landing on exp4's 5.0 M budget for a matched-size
+        # comparison. feat_hw lets LiteASPPv2 cap its dilations to the map.
+        # exp10 is exp8 plus BS-LEM (branch-stochastic masking); identical
+        # parameter count and zero inference cost, so it is only a
+        # training-time change.
+        # exp12 is exp8 plus ASMP (rotation-invariant spatial moment pooling),
+        # which keeps the geometry CheapTwoScalePool discards. See asmp.py.
+        # exp13 is exp8 VERBATIM -- the architecture is unchanged and the whole
+        # difference is the CTKD training objective (see distill.py), so exp8's
+        # 96.15 +/- 0.31 stays the control.
+        return RTDNetV8(num_classes=num_classes,
+                        base_ch=(44 if config == 'exp9' else base_ch),
+                        num_heads=num_heads, C=C, dropout=dropout,
+                        feat_hw=max(1, img_size // 32),
+                        branch_drop=(branch_drop if config == 'exp10' else 0.0),
+                        asmp=(asmp if config == 'exp12' else None),
+                        asmp_dim=asmp_dim,
+                        # exp14 runs the head at /16 rather than /32. Stride is
+                        # not a parameter, so this is exp8's parameter count and
+                        # exp8's tensor shapes exactly -- exp8 checkpoints load
+                        # with strict=True, which makes it a clean controlled
+                        # comparison and lets it reuse every existing pretrain.
+                        last_stride=(1 if config == 'exp14' else 2))
+    elif config == 'teacher':
+        # Stage 0 of CTKD: the distillation teacher, trained as an ordinary
+        # classifier so it acquires a head over the target label space.
+        # Distillation needs teacher LOGITS, and a randomly-initialised head
+        # produces noise -- the CTKD smoke test reached only 6-12 % that way.
+        from distill import build_teacher
+        import os as _os
+        return build_teacher(_os.environ.get('TEACHER_ARCH', 'resnet50'),
+                             num_classes, imagenet_init=True)
     else:
         raise ValueError(f'Unknown config: {config}')
 
@@ -86,9 +146,27 @@ CONFIG_DESC = {
     'exp4':     'Slim + LiteASPP + RepLEM + ECTBPlus + LateralFusion + TwoScalePool + V3  (arch +4)',
     'exp5': 'Slim + LiteASPP + RepLEM + ECTBPlus + MultiFPN + APH + TwoScalePool (arch +5)',
     'exp6': 'Slim + LiteASPP + RepLEM + ECTBPlus + MultiFPN + APH + TwoScalePool (arch +6)',
+    'exp7': 'RTDNet V7: DualLateralFusion + LightFreqGate + SEChannelAttention + GeMPool (arch +7)',
+    'exp8': 'RTDNet V8 @base32 (~2.7 M): size-aware dilations + DS-ASPP + cheap GeM head',
+    'exp9': 'RTDNet V8 @base44 (~5.1 M): same, widened to the exp4 budget',
+    'exp10': 'RTDNet V8 + BS-LEM: branch-stochastic masking over the C '
+             'block-diagonal LEM paths (train-time only, 0 inference cost)',
+    'exp12': 'RTDNet V8 + ASMP: rotation-invariant spatial moment pooling '
+             '(radial offset, spread, anisotropy) -- keeps the geometry that '
+             'global pooling discards',
+    'exp14': 'RTDNet V8 with the head at /16 (conv5 stride 1): same 2.737 M '
+             'parameters, 0.641 vs 0.358 GFLOPs, ECTB attends over 196 tokens '
+             'instead of 49, ASPP recovers its intended (2,4) dilations',
+    'exp13': 'RTDNet V8 + CTKD: distillation from a frozen MillionAID/ImageNet '
+             'teacher, KD weighted by the student confusion matrix '
+             '(architecture identical to exp8)',
+    'teacher': 'CTKD stage 0: the distillation teacher itself (ResNet-50), '
+               'fine-tuned on the target label space',
 }
 
-ALL_CONFIGS = ['baseline', 'exp1', 'exp2', 'exp3', 'exp4', 'exp5', 'exp6']
+ALL_CONFIGS = ['baseline', 'exp1', 'exp2', 'exp3', 'exp4', 'exp5', 'exp6',
+               'exp7', 'exp8', 'exp9', 'exp10', 'exp12', 'exp13', 'exp14',
+               'teacher']
 
 
 # ─── Data loading ─────────────────────────────────────────────────────────────
@@ -143,8 +221,8 @@ def setup_logger(save_dir: Path) -> logging.Logger:
     logger.setLevel(logging.INFO)
     logger.handlers = []
     fmt = logging.Formatter('%(asctime)s  %(message)s')
-    for h in [logging.FileHandler(save_dir / 'training.log'),
-              logging.StreamHandler(sys.stdout)]:
+    for h in [logging.FileHandler(save_dir / 'training.log', encoding='utf-8'),
+              logging.StreamHandler(open(sys.stdout.fileno(), mode='w', encoding='utf-8', buffering=1))]:
         h.setFormatter(fmt)
         logger.addHandler(h)
     logger.propagate = False
@@ -159,6 +237,44 @@ class AverageMeter:
         self.avg  = self.sum / self.count
 
 
+class EMA:
+    def __init__(self, model: nn.Module, decay: float = 0.999):
+        self.model = model
+        self.decay = decay
+        self.shadow = {k: v.detach().clone().float()
+                       for k, v in model.state_dict().items()}
+        self.backup = {}
+
+    @torch.no_grad()
+    def update(self):
+        for k, v in self.model.state_dict().items():
+            self.shadow[k].mul_(self.decay).add_(v.detach().float(),
+                                                 alpha=1.0 - self.decay)
+
+    def apply_shadow(self):
+        self.backup = {k: v.detach().clone()
+                       for k, v in self.model.state_dict().items()}
+        device = next(self.model.parameters()).device
+        self.model.load_state_dict({k: v.to(device)
+                                    for k, v in self.shadow.items()})
+
+    def restore(self):
+        self.model.load_state_dict(self.backup)
+        self.backup = {}
+
+    def state_dict(self):
+        return {'shadow': self.shadow, 'decay': self.decay}
+
+
+@torch.no_grad()
+def tta_predict(model, x):
+    logits = model(x)
+    logits += model(x.flip(-1))
+    logits += model(x.flip(-2))
+    logits += model(x.flip(-1).flip(-2))
+    return logits * 0.25
+
+
 def topk_acc(output, target, topk=(1,)):
     if target.dim() == 2:
         target = target.argmax(dim=1)
@@ -170,7 +286,8 @@ def topk_acc(output, target, topk=(1,)):
 
 
 def train_epoch(model, loader, criterion, optimizer, scaler,
-                device, logger, ep, log_every=20):
+                ema, device, logger, ep, log_every=20,
+                teacher=None, ctkd=None, tracker=None):
     model.train()
     lm, am = AverageMeter(), AverageMeter()
     for step, (imgs, labels) in enumerate(loader):
@@ -179,7 +296,20 @@ def train_epoch(model, loader, criterion, optimizer, scaler,
 
         with autocast(device_type=device.type, enabled=scaler is not None):
             logits = model(imgs)
-            loss   = criterion(logits, labels)
+            if teacher is not None:
+                assert ctkd is not None, "teacher given without a CTKD loss"
+                # Teacher sees the same augmented batch. no_grad keeps it out
+                # of the graph entirely -- it is frozen and in eval mode, so
+                # its BatchNorm statistics never drift either.
+                with torch.no_grad():
+                    t_logits = teacher(imgs)
+                loss = ctkd(logits, t_logits.detach(), labels,
+                            tracker.weights if tracker is not None else None)
+            else:
+                loss = criterion(logits, labels)
+
+        if tracker is not None:
+            tracker.update(logits.detach(), labels)
 
         optimizer.zero_grad()
         if scaler:
@@ -191,6 +321,9 @@ def train_epoch(model, loader, criterion, optimizer, scaler,
             loss.backward()
             nn.utils.clip_grad_norm_(model.parameters(), 10.)
             optimizer.step()
+
+        if ema is not None:
+            ema.update()
 
         with torch.no_grad():
             acc1, = topk_acc(logits, labels, topk=(1,))
@@ -204,13 +337,13 @@ def train_epoch(model, loader, criterion, optimizer, scaler,
 
 
 @torch.no_grad()
-def validate(model, loader, criterion, device):
+def validate(model, loader, criterion, device, use_tta=False):
     model.eval()
     lm, am1, am5 = AverageMeter(), AverageMeter(), AverageMeter()
     for imgs, labels in loader:
         imgs   = imgs.to(device, non_blocking=True)
         labels = labels.to(device, non_blocking=True)
-        out    = model(imgs)
+        out    = tta_predict(model, imgs) if use_tta else model(imgs)
         if labels.dim() == 2:
             labels = labels.argmax(dim=1)
         loss   = F.cross_entropy(out, labels)
@@ -226,14 +359,30 @@ def validate(model, loader, criterion, device):
 # ─── Single experiment ────────────────────────────────────────────────────────
 
 def run_experiment(config, args, train_loader, val_loader,
-                   num_classes, save_dir, logger, device):
+                   num_classes, save_dir, logger, device, class_names=None):
     logger.info(f'\n{"="*72}')
     logger.info(f'  Config : {config}')
     logger.info(f'  Desc   : {CONFIG_DESC[config]}')
     logger.info(f'{"="*72}')
 
     model = build_model(config, num_classes, args.base_ch,
-                        args.num_heads, args.C, args.dropout).to(device)
+                    args.num_heads, args.C, args.dropout,
+                    args.img_size, args.branch_drop,
+                    args.asmp, args.asmp_dim).to(device)
+    if config == 'exp12':
+        logger.info(f'  ASMP         : {args.asmp}  dim={args.asmp_dim}  '
+                    f'(rotation-invariant spatial moments; moments are '
+                    f'parameter-free)')
+    if config == 'exp10':
+        logger.info(f'  Branch drop  : {args.branch_drop}  (BS-LEM active on '
+                    f'lem1/lem2/lem3; zero inference cost)')
+    if args.ema == 'on':
+        use_ema = True
+    elif args.ema == 'off':
+        use_ema = False
+    else:                     # 'legacy' — reproduces the pre-Aug-2026 runs
+        use_ema = (config == 'exp7')
+    ema = EMA(model, decay=args.ema_decay) if use_ema else None
 
     total = sum(p.numel() for p in model.parameters())
     logger.info(f'  Params : {total:,}  ({total/1e6:.3f} M)  '
@@ -241,6 +390,23 @@ def run_experiment(config, args, train_loader, val_loader,
 
     criterion = LabelSmoothingLoss(num_classes=num_classes,
                                    smoothing=args.label_smoothing)
+
+    # ── CTKD: distillation from a frozen teacher, weighted by the student's
+    #    own confusion. ctkd_lambda = 0 is uniform KD exactly (see distill.py).
+    teacher = ctkd = tracker = None
+    if args.distill_teacher:
+        from distill import load_teacher, CTKDLoss, ConfusionTracker
+        teacher = load_teacher(args.distill_teacher, num_classes,
+                               checkpoint=args.distill_teacher_ckpt or None,
+                               device=device)
+        ctkd = CTKDLoss(criterion, alpha=args.distill_alpha,
+                        T=args.distill_T, lam=args.ctkd_lambda)
+        tracker = ConfusionTracker(num_classes, device=device)
+        tp = sum(p.numel() for p in teacher.parameters())
+        logger.info(f'  Distill      : teacher={args.distill_teacher} '
+                    f'({tp/1e6:.2f} M, frozen)  alpha={args.distill_alpha} '
+                    f'T={args.distill_T}  ctkd_lambda={args.ctkd_lambda}'
+                    f'{"  (= uniform KD)" if args.ctkd_lambda == 0 else ""}')
 
     optimizer = optim.SGD(model.parameters(), lr=args.lr,
                           momentum=args.momentum,
@@ -263,6 +429,34 @@ def run_experiment(config, args, train_loader, val_loader,
 
     history = dict(train_loss=[], train_acc=[], val_loss=[], val_acc=[])
 
+    if args.init_weights and os.path.isfile(args.init_weights):
+        # Transfer init: load every tensor whose name AND shape match. The
+        # classifier is skipped because the source task has a different class
+        # count, so it stays randomly initialised.
+        ckpt = torch.load(args.init_weights, map_location=device)
+        # Accept our own checkpoints ('model_state') and third-party ones:
+        # RSP's MillionAID weights use 'model', timm/mmcv use 'state_dict'.
+        src = ckpt
+        for k in ('model_state', 'model', 'state_dict'):
+            if isinstance(ckpt, dict) and k in ckpt:
+                src = ckpt[k]
+                break
+        src = {k.replace('module.', '').replace('backbone.', ''): v
+               for k, v in src.items()}
+        tgt  = model.state_dict()
+        keep = {k: v for k, v in src.items()
+                if k in tgt and tgt[k].shape == v.shape and not k.startswith('fc.')}
+        skipped = [k for k in src if k not in keep]
+        model.load_state_dict(keep, strict=False)
+        logger.info(f'  Init weights  : {args.init_weights}')
+        logger.info(f'  Loaded {len(keep)}/{len(src)} tensors '
+                    f'({sum(v.numel() for v in keep.values())/1e6:.3f} M); '
+                    f'skipped {len(skipped)}')
+        if skipped:
+            logger.info(f'  Skipped: {skipped[:6]}{" ..." if len(skipped) > 6 else ""}')
+        if not keep:
+            raise RuntimeError('init_weights matched nothing -- wrong checkpoint?')
+
     if args.resume and os.path.isfile(args.resume):
         ckpt = torch.load(args.resume, map_location=device)
         model.load_state_dict(ckpt['model_state'])
@@ -274,8 +468,32 @@ def run_experiment(config, args, train_loader, val_loader,
     for ep in range(start_epoch, args.epochs + 1):
         t0 = time.time()
         tr_loss, tr_acc = train_epoch(model, train_loader, criterion,
-                                      optimizer, scaler, device, logger, ep)
+                                      optimizer, scaler, ema, device, logger, ep,
+                                      teacher=teacher, ctkd=ctkd,
+                                      tracker=tracker)
+
+        if tracker is not None:
+            # Fold this epoch's confusion into next epoch's weights. Once per
+            # epoch, not per step: 78 batches is far too few for a stable
+            # per-step estimate, and per-step weights would couple to batch
+            # composition rather than to genuine class confusability.
+            w = tracker.finalise(args.ctkd_lambda)
+            if ep % 20 == 0 and args.ctkd_lambda > 0:
+                top = torch.topk(w, 3)
+                names = ', '.join(
+                    f'{class_names[i] if class_names else i}={w[i]:.2f}'
+                    for i in top.indices.tolist())
+                logger.info(f'   [CTKD] most-weighted classes: {names}')
+
+        use_ema_this_epoch = bool(ema is not None and ep >= args.ema_warmup_epochs)
+        if use_ema_this_epoch:
+            ema.apply_shadow()
+
         va_loss, va_acc, va5 = validate(model, val_loader, criterion, device)
+
+        if use_ema_this_epoch:
+            ema.restore()
+
         scheduler.step()
         cur_lr = scheduler.get_last_lr()[0]
 
@@ -291,8 +509,15 @@ def run_experiment(config, args, train_loader, val_loader,
 
         if va_acc > best_acc:
             best_acc, best_ep, no_imp = va_acc, ep, 0
-            torch.save(dict(epoch=ep, model_state=model.state_dict(),
-                            val_acc=va_acc, config=config),
+            checkpoint_state = (
+                {k: v.detach().cpu() for k, v in ema.shadow.items()}
+                if ema is not None else model.state_dict()
+            )
+            torch.save(dict(epoch=ep,
+                            model_state=checkpoint_state,
+                            val_acc=va_acc, config=config,
+                            ema_state=(ema.state_dict() if ema is not None else None),
+                            ),
                        save_dir / f'{config}_best.pt')
             logger.info(f'   [BEST] new best {best_acc:.2f}%  (epoch {best_ep})')
         else:
@@ -305,6 +530,17 @@ def run_experiment(config, args, train_loader, val_loader,
             logger.info(f'  Early stop at epoch {ep}  '
                         f'(best {best_acc:.2f}% @ ep {best_ep})')
             break
+
+    final_tta_acc = None
+    if ema is not None:
+        ema.apply_shadow()
+        final_use_tta = not args.no_tta
+        final_loss, final_tta_acc, final_top5 = validate(
+            model, val_loader, criterion, device, use_tta=final_use_tta)
+        logger.info(
+            f'  Final EMA eval | loss={final_loss:.4f} '
+            f'acc={final_tta_acc:.2f}% top5={final_top5:.2f}% '
+            f'tta={final_use_tta}')
 
     # ── Reparameterize if applicable ──────────────────────────────────────────
     if hasattr(model, 'reparameterize'):
@@ -330,8 +566,18 @@ def run_experiment(config, args, train_loader, val_loader,
     return dict(
         config       = config,
         description  = CONFIG_DESC[config],
+        # PRIMARY metric: best-epoch top-1, no TTA. Comparable across configs.
         best_val_acc = round(best_acc, 2),
+        # Secondary, EMA-only: final-weights top-1 with TTA. Never mix with the
+        # primary metric (the old code took max() of the two, which is invalid).
+        final_tta_acc= (round(final_tta_acc, 2)
+                        if final_tta_acc is not None else None),
+        ema_best_val_acc = round(best_acc, 2),
         best_epoch   = best_ep,
+        seed         = args.seed,
+        img_size     = args.img_size,
+        train_ratio  = args.train_ratio,
+        ema_used     = bool(ema is not None),
         params_M     = round(total / 1e6, 4),
         size_MB      = round(total * 4 / 1024**2, 2),
         inf_ms       = round(inf_ms, 2),
@@ -357,15 +603,52 @@ def main():
     p.add_argument('--num_heads',       type=int,   default=4)
     p.add_argument('--C',               type=int,   default=16)
     p.add_argument('--dropout',         type=float, default=0.3)
-    p.add_argument('--epochs',          type=int,   default=300)
+    p.add_argument('--epochs',          type=int,   default=400)
     p.add_argument('--batch_size',      type=int,   default=64)
     p.add_argument('--lr',              type=float, default=0.01)
     p.add_argument('--min_lr',          type=float, default=1e-6)
     p.add_argument('--warmup_epochs',   type=int,   default=5)
     p.add_argument('--momentum',        type=float, default=0.937)
     p.add_argument('--weight_decay',    type=float, default=0.0005)
-    p.add_argument('--label_smoothing', type=float, default=0.15)
-    p.add_argument('--patience',        type=int,   default=60)
+    p.add_argument('--label_smoothing', type=float, default=0.05)
+    p.add_argument('--patience',        type=int,   default=80)
+    p.add_argument('--ema_decay',       type=float, default=0.999)
+    p.add_argument('--ema_warmup_epochs', type=int, default=30)
+    p.add_argument('--no_tta',          action='store_true')
+    p.add_argument('--branch_drop', type=float, default=0.0,
+                   help='exp10 only: BS-LEM branch drop probability. Masks '
+                        'whole block-diagonal LEM paths during training; '
+                        'inactive at eval, so inference cost and parameter '
+                        'count are unchanged. 0.0 == plain RepLEM.')
+    p.add_argument('--asmp', choices=['32', '32+16'], default=None,
+                   help="exp12 only: where to attach ASMP. '32' reads the aph "
+                        "output (/32); '32+16' adds a second head on the lem3 "
+                        "output (/16, 4x the positions so less noisy second "
+                        "moments). Omit for plain exp8.")
+    p.add_argument('--asmp_dim', type=int, default=128,
+                   help='exp12 only: ASMP projection width per attachment '
+                        'point. The moments themselves are parameter-free.')
+    p.add_argument('--distill_teacher', type=str, default='',
+                   help="exp13: frozen teacher, e.g. resnet50 / rsp_resnet50 / "
+                        "swin_t. Empty disables distillation entirely.")
+    p.add_argument('--distill_teacher_ckpt', type=str, default='',
+                   help='Fine-tuned teacher checkpoint. Required in practice: '
+                        'the teacher needs a head over the target label space.')
+    p.add_argument('--distill_alpha', type=float, default=0.7,
+                   help='Weight on the KD term; 1-alpha goes to cross-entropy.')
+    p.add_argument('--distill_T', type=float, default=4.0,
+                   help='Distillation temperature.')
+    p.add_argument('--ctkd_lambda', type=float, default=0.0,
+                   help='Confusion targeting strength. 0 == uniform KD '
+                        'EXACTLY (verified bitwise in distill.py). Weights are '
+                        'renormalised to mean 1, so this moves KD weight '
+                        'between classes without changing the total.')
+    p.add_argument('--ema', choices=['on', 'off', 'legacy'],
+                   default='legacy',
+                   help="EMA policy. 'legacy' = EMA for exp7 only, which "
+                        "reproduces the earlier runs. Use 'on' or 'off' to "
+                        "apply it uniformly -- required for any fair "
+                        "cross-config comparison.")
     p.add_argument('--configs',         nargs='+',  default=['exp3'],
                    choices=ALL_CONFIGS,
                    help='Which experiments to run. Default: exp3 only')
@@ -376,6 +659,11 @@ def main():
                    help='Disable automatic mixed precision')
     p.add_argument('--resume', type=str, default='',
                help='Path to checkpoint to resume from')
+    p.add_argument('--init_weights', type=str, default='',
+                   help='Checkpoint to initialise from (transfer learning). '
+                        'Loads name+shape-matching tensors except the fc head, '
+                        'so the source task may have a different class count. '
+                        'Unlike --resume this does not restore epoch/optimiser.')
     args = p.parse_args()
 
     save_dir = (Path(args.save_dir) /
@@ -402,16 +690,40 @@ def main():
         logger.error(f'Dataset directory not found: {args.data}')
         sys.exit(1)
 
-    tmp_ds      = datasets.ImageFolder(args.data)
-    num_classes = args.num_classes or len(tmp_ds.classes)
-    del tmp_ds
-    logger.info(f'  Classes : {num_classes}')
+    # ImageNet arrives as parquet shards rather than an ImageFolder tree --
+    # 1.28 M loose JPEGs would be unusable on NTFS -- so detect that layout and
+    # route to the parquet reader. It uses the dataset's own train/val split,
+    # so --train_ratio does not apply and is ignored with a warning rather than
+    # silently doing something different from what the command line says.
+    import glob as _glob
+    parquet_root = bool(_glob.glob(os.path.join(args.data, 'train-*.parquet')))
 
-    train_loader, val_loader, class_names = get_dataloaders_strong(
-        root=args.data, train_ratio=args.train_ratio,
-        image_size=args.img_size, batch_size=args.batch_size,
-        num_workers=args.num_workers, seed=args.seed,
-        num_classes=num_classes)
+    if parquet_root:
+        from imagenet_parquet import get_dataloaders_parquet
+        num_classes = args.num_classes or 1000
+        logger.info(f'  Classes : {num_classes}  (parquet shards)')
+        if abs(args.train_ratio - 0.5) > 1e-9:
+            logger.warning(f'  --train_ratio {args.train_ratio} ignored: '
+                           f'parquet datasets carry their own train/val split')
+        collator = MixupCutMixCollator(
+            mixup_alpha=0.4, cutmix_alpha=1.0, cutmix_prob=0.5,
+            mixup_prob=0.5, num_classes=num_classes)
+        train_loader, val_loader, _sampler = get_dataloaders_parquet(
+            root=args.data, image_size=args.img_size,
+            batch_size=args.batch_size, num_workers=args.num_workers,
+            seed=args.seed, collator=collator)
+        class_names = [str(i) for i in range(num_classes)]
+    else:
+        tmp_ds      = datasets.ImageFolder(args.data)
+        num_classes = args.num_classes or len(tmp_ds.classes)
+        del tmp_ds
+        logger.info(f'  Classes : {num_classes}')
+
+        train_loader, val_loader, class_names = get_dataloaders_strong(
+            root=args.data, train_ratio=args.train_ratio,
+            image_size=args.img_size, batch_size=args.batch_size,
+            num_workers=args.num_workers, seed=args.seed,
+            num_classes=num_classes)
 
     logger.info(f'  Train batches : {len(train_loader)}')
     logger.info(f'  Val   batches : {len(val_loader)}')
@@ -419,14 +731,14 @@ def main():
     results = []
     for config in args.configs:
         r = run_experiment(config, args, train_loader, val_loader,
-                           num_classes, save_dir, logger, device)
+                           num_classes, save_dir, logger, device, class_names)
         results.append(r)
 
     # ── Summary table ─────────────────────────────────────────────────────────
     logger.info('\n' + '=' * 72)
     logger.info('  RESULTS')
     logger.info('=' * 72)
-    logger.info(f"  {'Config':<12} {'Acc%':>7} {'ΔAcc':>7} "
+    logger.info(f"  {'Config':<12} {'Acc%':>7} {'DeltaAcc':>7} "
                 f"{'Params(M)':>10} {'MB':>6} {'InfMS':>7} {'FPS':>6}")
     logger.info('-' * 72)
 
@@ -450,7 +762,7 @@ def main():
     summary = dict(results=results, settings=vars(args))
     with open(save_dir / 'results.json', 'w') as f:
         json.dump(summary, f, indent=2)
-    logger.info(f'  Saved → {save_dir / "results.json"}')
+    logger.info(f'  Saved -> {save_dir / "results.json"}')
 
 
 if __name__ == '__main__':
