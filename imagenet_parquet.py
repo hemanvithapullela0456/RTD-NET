@@ -65,13 +65,31 @@ class ParquetImageDataset(Dataset):
             pf = self._pf[fi] = pq.ParquetFile(self.files[fi])
         return pf
 
+    def _read_group(self, fi, g, attempts=6):
+        """read_row_group with retries. The shards live on an external drive,
+        and one transient 'Error reading bytes from file' killed a 24-hour
+        pretrain at epoch 36. Reopen the handle and back off (1, 2, 4, ... s,
+        ~1 min in total) before giving up."""
+        import time
+        for k in range(attempts):
+            try:
+                return self._handle(fi).read_row_group(g)
+            except OSError as e:
+                self._pf.pop(fi, None)          # stale handle: reopen
+                if k == attempts - 1:
+                    raise
+                print(f"[imagenet_parquet] read error on {self.files[fi]} "
+                      f"group {g} ({e}); retry {k + 1}/{attempts - 1}",
+                      flush=True)
+                time.sleep(2 ** k)
+
     def _group(self, gi):
         hit = self._cache.get(gi)
         if hit is not None:
             self._cache.move_to_end(gi)
             return hit
         fi, g, _ = self.groups[gi]
-        tbl = self._handle(fi).read_row_group(g)
+        tbl = self._read_group(fi, g)
         imgs = tbl.column("image").to_pylist()
         labs = tbl.column("label").to_pylist()
         val = (imgs, labs)

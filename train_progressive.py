@@ -125,6 +125,37 @@ def build_model(config: str, num_classes: int, base_ch: int,
                         # with strict=True, which makes it a clean controlled
                         # comparison and lets it reuse every existing pretrain.
                         last_stride=(1 if config == 'exp14' else 2))
+    elif config == 'exp8_plain':
+        # Diagnostic: exp8's backbone with GAP + FC instead of the RTD head
+        # stack. See RTDNetV8Plain.
+        from rtdnet_v8 import RTDNetV8Plain
+        return RTDNetV8Plain(num_classes=num_classes, base_ch=base_ch,
+                             num_heads=num_heads, C=C, dropout=dropout,
+                             feat_hw=max(1, img_size // 32))
+    elif config in ('exp8_deep', 'mnv2_rtdhead'):
+        # Follow-ups to the ImageNet-100 diagnosis; see the class docstrings.
+        from rtdnet_v8 import RTDNetV8Deep, MNv2RTDHead
+        cls = RTDNetV8Deep if config == 'exp8_deep' else MNv2RTDHead
+        return cls(num_classes=num_classes, base_ch=base_ch,
+                   num_heads=num_heads, C=C, dropout=dropout,
+                   feat_hw=max(1, img_size // 32))
+    elif config in ('c4mnv2', 'c4mnv2_w2'):
+        # Rotation-equivariant MobileNetV2 (p4 group convolutions); see
+        # c4net.py. x1 matches MobileNetV2's FLOPs at ~1/4 of its parameters,
+        # w2 roughly matches its parameters at ~4x the FLOPs. Exactly
+        # rotation-invariant at odd-sided inputs such as 225 px.
+        from c4net import C4MobileNetV2
+        return C4MobileNetV2(num_classes=num_classes,
+                             width_mult=(2.0 if config == 'c4mnv2_w2' else 1.0),
+                             dropout=dropout)
+    elif config == 'mnv2':
+        # Diagnostic reference: torchvision MobileNetV2 at width 1.0, randomly
+        # initialised, the standard network of RTD-Net's size. Trained with the
+        # identical recipe, it says whether 46 % on ImageNet is RTD-Net's
+        # ceiling or the recipe's.
+        from torchvision.models import mobilenet_v2
+        return mobilenet_v2(weights=None, width_mult=1.0,
+                            num_classes=num_classes, dropout=dropout)
     elif config == 'teacher':
         # Stage 0 of CTKD: the distillation teacher, trained as an ordinary
         # classifier so it acquires a head over the target label space.
@@ -162,17 +193,30 @@ CONFIG_DESC = {
              '(architecture identical to exp8)',
     'teacher': 'CTKD stage 0: the distillation teacher itself (ResNet-50), '
                'fine-tuned on the target label space',
+    'exp8_plain': 'exp8 backbone + GAP + FC (no ECTB / ASPP / fusion / APH / '
+                  'GeM): diagnostic for the head stack',
+    'exp8_deep': 'exp8 with RepLEM depth 1-2-4 (was 1-1-1) and one ECTB: '
+                 'capacity moved from the /32 head into the backbone',
+    'mnv2_rtdhead': 'MobileNetV2 x1.0 features + exp8 head stack: does the '
+                    'head help on a strong backbone?',
+    'c4mnv2': 'C4 rotation-equivariant MobileNetV2 x1 (p4 group convs): '
+              'same FLOPs as MobileNetV2, ~1/4 of the parameters',
+    'c4mnv2_w2': 'C4 rotation-equivariant MobileNetV2 x2: about the same '
+                 'parameters as MobileNetV2, ~4x the FLOPs',
+    'mnv2': 'torchvision MobileNetV2 x1.0, random init: size-matched '
+                'reference network',
 }
 
 ALL_CONFIGS = ['baseline', 'exp1', 'exp2', 'exp3', 'exp4', 'exp5', 'exp6',
                'exp7', 'exp8', 'exp9', 'exp10', 'exp12', 'exp13', 'exp14',
-               'teacher']
+               'teacher', 'exp8_plain', 'mnv2', 'exp8_deep', 'mnv2_rtdhead', 'c4mnv2', 'c4mnv2_w2']
 
 
 # ─── Data loading ─────────────────────────────────────────────────────────────
 
 def get_dataloaders_strong(root, train_ratio, image_size, batch_size,
-                           num_workers, seed, num_classes):
+                           num_workers, seed, num_classes,
+                           mixup_prob=0.5, cutmix_prob=0.5):
     import random
     full_ds = datasets.ImageFolder(root)
     nc      = len(full_ds.classes)
@@ -200,7 +244,7 @@ def get_dataloaders_strong(root, train_ratio, image_size, batch_size,
 
     collator = MixupCutMixCollator(
         mixup_alpha=0.4, cutmix_alpha=1.0,
-        cutmix_prob=0.5, mixup_prob=0.5,
+        cutmix_prob=cutmix_prob, mixup_prob=mixup_prob,
         num_classes=num_classes)
 
     train_loader = DataLoader(
@@ -266,6 +310,33 @@ class EMA:
         return {'shadow': self.shadow, 'decay': self.decay}
 
 
+def load_trusted_checkpoint(path, device):
+    """torch.load for local checkpoints we chose to load.
+
+    torch >= 2.6 defaults to weights_only=True, which rejects the RSP
+    MillionAID file because it pickles a yacs.config.CfgNode next to its
+    tensors. Every checkpoint of ours loads on the safe path; only when that
+    is refused do we fall back to a full unpickle, with a stub standing in for
+    yacs so the package need not be installed. Never point this at a file you
+    did not download deliberately.
+    """
+    import pickle
+    try:
+        return torch.load(path, map_location=device)
+    except pickle.UnpicklingError:
+        import types
+        if 'yacs.config' not in sys.modules:
+            class CfgNode(dict):
+                def __setstate__(self, state):
+                    if isinstance(state, dict):
+                        self.__dict__.update(state)
+            pkg, mod = types.ModuleType('yacs'), types.ModuleType('yacs.config')
+            mod.CfgNode = CfgNode
+            pkg.config = mod
+            sys.modules['yacs'], sys.modules['yacs.config'] = pkg, mod
+        return torch.load(path, map_location=device, weights_only=False)
+
+
 @torch.no_grad()
 def tta_predict(model, x):
     logits = model(x)
@@ -283,6 +354,9 @@ def topk_acc(output, target, topk=(1,)):
     correct = pred.t().eq(target.view(1, -1).expand_as(pred.t()))
     return [correct[:k].reshape(-1).float().sum().mul_(100. / bsz).item()
             for k in topk]
+
+
+CLIP_GRAD = 10.0   # max grad norm; set from --clip_grad in main()
 
 
 def train_epoch(model, loader, criterion, optimizer, scaler,
@@ -315,11 +389,11 @@ def train_epoch(model, loader, criterion, optimizer, scaler,
         if scaler:
             scaler.scale(loss).backward()
             scaler.unscale_(optimizer)
-            nn.utils.clip_grad_norm_(model.parameters(), 10.)
+            nn.utils.clip_grad_norm_(model.parameters(), CLIP_GRAD)
             scaler.step(optimizer); scaler.update()
         else:
             loss.backward()
-            nn.utils.clip_grad_norm_(model.parameters(), 10.)
+            nn.utils.clip_grad_norm_(model.parameters(), CLIP_GRAD)
             optimizer.step()
 
         if ema is not None:
@@ -433,7 +507,7 @@ def run_experiment(config, args, train_loader, val_loader,
         # Transfer init: load every tensor whose name AND shape match. The
         # classifier is skipped because the source task has a different class
         # count, so it stays randomly initialised.
-        ckpt = torch.load(args.init_weights, map_location=device)
+        ckpt = load_trusted_checkpoint(args.init_weights, device)
         # Accept our own checkpoints ('model_state') and third-party ones:
         # RSP's MillionAID weights use 'model', timm/mmcv use 'state_dict'.
         src = ckpt
@@ -458,15 +532,57 @@ def run_experiment(config, args, train_loader, val_loader,
             raise RuntimeError('init_weights matched nothing -- wrong checkpoint?')
 
     if args.resume and os.path.isfile(args.resume):
-        ckpt = torch.load(args.resume, map_location=device)
+        ckpt = load_trusted_checkpoint(args.resume, device)
         model.load_state_dict(ckpt['model_state'])
-        best_acc = ckpt.get('val_acc', 0.0)
-        best_ep = ckpt.get('epoch', 0)
-        start_epoch = best_ep + 1
-        logger.info(f"Resumed from {args.resume} at epoch {best_ep}")
+        if 'optimizer_state' in ckpt:
+            # A *_last.pt written every epoch: restore everything that shapes
+            # the rest of the run, so the resumed run continues the SAME
+            # learning-rate schedule with the same momentum and loss scale.
+            optimizer.load_state_dict(ckpt['optimizer_state'])
+            scheduler.load_state_dict(ckpt['scheduler_state'])
+            if scaler is not None and ckpt.get('scaler_state'):
+                scaler.load_state_dict(ckpt['scaler_state'])
+            if ema is not None and ckpt.get('ema_shadow'):
+                ema.shadow = {k: v.to(device)
+                              for k, v in ckpt['ema_shadow'].items()}
+            best_acc, best_ep = ckpt['best_acc'], ckpt['best_ep']
+            no_imp, history = ckpt['no_imp'], ckpt['history']
+            start_epoch = ckpt['epoch'] + 1
+            logger.info(f"Resumed FULL state from {args.resume}: finished "
+                        f"epoch {ckpt['epoch']}, best {best_acc:.2f}% @ ep "
+                        f"{best_ep}, lr now {scheduler.get_last_lr()[0]:.6f}")
+        else:
+            # Weights of a best checkpoint only (no optimiser state). Salvage
+            # path for a run that died before it wrote a *_last.pt: continue
+            # from that epoch with the LR schedule put where that epoch left
+            # it (it is a pure function of the epoch) and the history kept up
+            # to it. Only the SGD momentum buffers restart from zero, which
+            # they rebuild within a few dozen iterations.
+            best_acc = ckpt.get('val_acc', 0.0)
+            best_ep = ckpt.get('epoch', 0)
+            start_epoch = best_ep + 1
+            for _ in range(best_ep):
+                scheduler.step()
+            _hp = save_dir / f'{config}_history.json'
+            if _hp.is_file():
+                try:
+                    with open(_hp) as _f:
+                        history = {k: v[:best_ep]
+                                   for k, v in json.load(_f).items()}
+                except (OSError, ValueError):
+                    pass
+            logger.info(f"Resumed WEIGHTS ONLY from {args.resume} at epoch "
+                        f"{best_ep}: LR schedule advanced to "
+                        f"{scheduler.get_last_lr()[0]:.6f}, momentum restarts")
 
     for ep in range(start_epoch, args.epochs + 1):
         t0 = time.time()
+        # A sampler that reshuffles per epoch needs telling the epoch; the
+        # ImageNet parquet sampler seeds its permutation from it. Without this
+        # every epoch would walk the identical order.
+        _samp = getattr(train_loader, 'sampler', None)
+        if hasattr(_samp, 'set_epoch'):
+            _samp.set_epoch(ep)
         tr_loss, tr_acc = train_epoch(model, train_loader, criterion,
                                       optimizer, scaler, ema, device, logger, ep,
                                       teacher=teacher, ctkd=ctkd,
@@ -525,6 +641,23 @@ def run_experiment(config, args, train_loader, val_loader,
 
         with open(save_dir / f'{config}_history.json', 'w') as f:
             json.dump(history, f, indent=2)
+
+        # Full state after EVERY epoch, written to a temp file and renamed so
+        # a power cut mid-write cannot leave a truncated checkpoint. A killed
+        # run resumes from here (see --resume) instead of starting over; for a
+        # multi-day ImageNet pretrain that is the difference between losing
+        # one epoch and losing everything. Deleted once results.json exists.
+        _last = dict(
+            epoch=ep, config=config, model_state=model.state_dict(),
+            optimizer_state=optimizer.state_dict(),
+            scheduler_state=scheduler.state_dict(),
+            scaler_state=(scaler.state_dict() if scaler is not None else None),
+            ema_shadow=({k: v.detach().cpu() for k, v in ema.shadow.items()}
+                        if ema is not None else None),
+            best_acc=best_acc, best_ep=best_ep, no_imp=no_imp, history=history)
+        _tmp = save_dir / f'{config}_last.pt.tmp'
+        torch.save(_last, _tmp)
+        os.replace(_tmp, save_dir / f'{config}_last.pt')
 
         if no_imp >= args.patience:
             logger.info(f'  Early stop at epoch {ep}  '
@@ -593,7 +726,7 @@ def main():
     p.add_argument('--data',            default='data/aid',
                    help='Path to dataset root (ImageFolder structure)')
     p.add_argument('--dataset',         default='aid',
-                   choices=['aid', 'nwpu'])
+                   choices=['aid', 'nwpu', 'imagenet'])
     p.add_argument('--num_classes',     type=int,   default=None,
                    help='Override class count (auto-detected if omitted)')
     p.add_argument('--train_ratio',     type=float, default=0.5,
@@ -611,6 +744,14 @@ def main():
     p.add_argument('--momentum',        type=float, default=0.937)
     p.add_argument('--weight_decay',    type=float, default=0.0005)
     p.add_argument('--label_smoothing', type=float, default=0.05)
+    p.add_argument('--clip_grad',       type=float, default=10.0,
+                   help='Max gradient norm (default 10, the value every '
+                        'result so far used)')
+    p.add_argument('--mixup_prob',      type=float, default=0.5,
+                   help='Per-batch probability of mixup (default 0.5, the '
+                        'value every result so far was trained with)')
+    p.add_argument('--cutmix_prob',     type=float, default=0.5,
+                   help='Per-batch probability of cutmix (default 0.5)')
     p.add_argument('--patience',        type=int,   default=80)
     p.add_argument('--ema_decay',       type=float, default=0.999)
     p.add_argument('--ema_warmup_epochs', type=int, default=30)
@@ -658,16 +799,26 @@ def main():
     p.add_argument('--no_amp',          action='store_true',
                    help='Disable automatic mixed precision')
     p.add_argument('--resume', type=str, default='',
-               help='Path to checkpoint to resume from')
+               help='Checkpoint to resume from. A <config>_last.pt (written '
+                    'every epoch) restores the optimiser, LR schedule, loss '
+                    'scale, history and best-so-far and continues IN THAT '
+                    "RUN'S FOLDER; a <config>_best.pt restores weights only.")
     p.add_argument('--init_weights', type=str, default='',
                    help='Checkpoint to initialise from (transfer learning). '
                         'Loads name+shape-matching tensors except the fc head, '
                         'so the source task may have a different class count. '
                         'Unlike --resume this does not restore epoch/optimiser.')
     args = p.parse_args()
+    global CLIP_GRAD
+    CLIP_GRAD = args.clip_grad
 
-    save_dir = (Path(args.save_dir) /
-                f"{args.dataset}_{datetime.now().strftime('%Y%m%d_%H%M%S')}")
+    if args.resume and os.path.isfile(args.resume):
+        # Continue in the run's own folder, so best.pt, history and
+        # results.json stay together instead of being split across two runs.
+        save_dir = Path(args.resume).resolve().parent
+    else:
+        save_dir = (Path(args.save_dir) /
+                    f"{args.dataset}_{datetime.now().strftime('%Y%m%d_%H%M%S')}")
     save_dir.mkdir(parents=True, exist_ok=True)
     logger = setup_logger(save_dir)
 
@@ -706,8 +857,8 @@ def main():
             logger.warning(f'  --train_ratio {args.train_ratio} ignored: '
                            f'parquet datasets carry their own train/val split')
         collator = MixupCutMixCollator(
-            mixup_alpha=0.4, cutmix_alpha=1.0, cutmix_prob=0.5,
-            mixup_prob=0.5, num_classes=num_classes)
+            mixup_alpha=0.4, cutmix_alpha=1.0, cutmix_prob=args.cutmix_prob,
+            mixup_prob=args.mixup_prob, num_classes=num_classes)
         train_loader, val_loader, _sampler = get_dataloaders_parquet(
             root=args.data, image_size=args.img_size,
             batch_size=args.batch_size, num_workers=args.num_workers,
@@ -723,7 +874,8 @@ def main():
             root=args.data, train_ratio=args.train_ratio,
             image_size=args.img_size, batch_size=args.batch_size,
             num_workers=args.num_workers, seed=args.seed,
-            num_classes=num_classes)
+            num_classes=num_classes,
+            mixup_prob=args.mixup_prob, cutmix_prob=args.cutmix_prob)
 
     logger.info(f'  Train batches : {len(train_loader)}')
     logger.info(f'  Val   batches : {len(val_loader)}')
@@ -763,6 +915,9 @@ def main():
     with open(save_dir / 'results.json', 'w') as f:
         json.dump(summary, f, indent=2)
     logger.info(f'  Saved -> {save_dir / "results.json"}')
+    # the run is complete; its resume checkpoint has done its job
+    for f in save_dir.glob('*_last.pt*'):
+        f.unlink(missing_ok=True)
 
 
 if __name__ == '__main__':

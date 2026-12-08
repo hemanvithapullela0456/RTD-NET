@@ -1,0 +1,95 @@
+condition,seed,best_top1,best_epoch,last_top1,epochs_run
+"Reference 5.0M, scratch, AID50",42,95.16,397,94.94,400
+"Reference 5.0M, scratch, AID50",1337,94.92,386,94.9,400
+"Reference 5.0M, scratch, AID50",2024,95.3,387,94.86,400
+"Extra attention+fusion, scratch, AID50",42,95.08,381,94.66,400
+"Extra attention+fusion, scratch, AID50",1337,95.22,383,94.98,400
+"Extra attention+fusion, scratch, AID50",2024,94.92,368,94.64,400
+"Compact 2.74M, scratch, AID50",42,95.24,379,94.76,400
+"Compact 2.74M, scratch, AID50",1337,94.98,373,94.72,400
+"Compact 2.74M, scratch, AID50",2024,94.92,391,94.82,400
+"Width 1.4x, scratch, AID50",42,95.22,387,94.96,400
+"Branch dropout 0.1, scratch, AID50",42,94.84,345,94.4,400
+"Branch dropout 0.1, scratch, AID50",1337,94.64,364,94.34,400
+"Branch dropout 0.1, scratch, AID50",2024,94.8,361,94.74,400
+"MobileNetV2, scratch, AID50 (225px)",42,95.76,329,95.5,400
+"MobileNetV2, scratch, AID50 (225px)",1337,95.92,391,95.82,400
+"NWPU-120ep init, AID50",42,95.9,184,95.84,200
+"NWPU-120ep init, AID50",1337,96.5,194,96.42,200
+"NWPU-120ep init, AID50",2024,96.06,129,95.94,189
+"Moment pooling, AID50",42,96.0,157,95.74,200
+"Distillation, AID50",42,96.32,195,96.04,200
+"Confusion-weighted distillation, AID50",42,96.3,193,96.02,200
+"Distillation, NWPU10",42,89.09,782,88.9,800
+"Head at 1/16, AID50",42,96.88,175,96.74,200
+"Head at 1/16, AID50",1337,96.7,157,96.6,200
+"Head at 1/16, AID50",2024,96.7,140,96.56,200
+"NWPU-400ep init, AID50",42,97.1,185,96.82,200
+"NWPU-400ep init, AID50",1337,96.82,188,96.72,200
+"NWPU-400ep init, AID50",2024,96.76,129,96.52,189
+"NWPU-800ep init, AID50",42,96.84,173,96.5,200
+"NWPU-800ep init, AID50",1337,96.9,165,96.78,200
+"NWPU-800ep init, AID50",2024,96.82,190,96.68,200
+"NWPU-120ep init, AID20",42,93.95,170,93.78,200
+"NWPU-120ep init, AID20",1337,94.15,169,93.92,200
+"NWPU-120ep init, AID20",2024,94.14,191,94.03,200
+"NWPU-800ep init, AID20",42,95.04,176,94.92,200
+"NWPU-800ep init, AID20",1337,95.33,178,95.29,200
+"NWPU-800ep init, AID20",2024,95.36,200,95.36,200
+"AID-120ep init, 200ep, NWPU10",42,85.62,190,85.25,200
+"AID-120ep init, 200ep, NWPU10",1337,85.28,194,84.97,200
+"AID-120ep init, 200ep, NWPU10",2024,85.49,192,85.37,200
+"AID-120ep init, 800ep, NWPU10",42,87.73,796,87.3,800
+"AID-120ep init, 800ep, NWPU10",1337,87.23,749,86.75,800
+"AID-120ep init, 800ep, NWPU10",2024,87.77,790,87.25,800
+"AID-400ep init, 800ep, NWPU10",42,88.93,701,88.54,800
+"AID-400ep init, 800ep, NWPU10",1337,88.69,774,88.26,800
+"AID-400ep init, 800ep, NWPU10",2024,88.87,725,88.54,800
+"AID-120ep init, 200ep, NWPU20",42,89.62,180,89.14,200
+"AID-120ep init, 200ep, NWPU20",1337,89.36,182,88.77,200
+"AID-120ep init, 200ep, NWPU20",2024,89.74,187,89.45,200
+"AID-120ep init, 800ep, NWPU20",42,91.98,735,91.74,800
+"AID-120ep init, 800ep, NWPU20",1337,91.84,727,91.71,800
+"AID-120ep init, 800ep, NWPU20",2024,91.79,743,91.53,800
+"AID-400ep init, 800ep, NWPU20",42,92.22,778,92.05,800
+"AID-400ep init, 800ep, NWPU20",1337,91.99,714,91.85,800
+"AID-400ep init, 800ep, NWPU20",2024,92.05,764,91.91,800
+"ImageNet init, AID50",42,96.4,154,96.32,200
+"ImageNet init, AID50",1337,96.34,158,96.26,200
+"ImageNet init, AID50",2024,96.48,148,96.22,200
+"ImageNet init, AID20",42,93.75,117,93.42,177
+"ImageNet init, AID20",1337,94.01,195,93.91,200
+"ImageNet init, AID20",2024,94.17,191,93.89,200
+"ImageNet init, NWPU10",42,91.85,708,91.47,800
+"ImageNet init, NWPU10",1337,91.47,681,91.07,800
+"ImageNet init, NWPU10",2024,91.7,725,91.51,800
+"ImageNet init, NWPU20",42,94.06,787,94.04,800
+"ImageNet init, NWPU20",1337,94.24,782,94.15,800
+"ImageNet init, NWPU20",2024,93.92,689,93.84,800
+"nwpu init, ucm",42,99.29,119,98.81,179
+"nwpu init, ucm",1337,99.05,89,98.57,149
+"nwpu init, ucm",2024,98.33,51,97.86,111
+"aid init, ucm",42,98.81,144,98.57,200
+"aid init, ucm",1337,99.76,127,99.52,187
+"aid init, ucm",2024,98.81,129,98.1,189
+"imagenet init, ucm",42,99.05,110,98.57,170
+"imagenet init, ucm",1337,98.81,96,98.57,156
+"imagenet init, ucm",2024,98.33,127,98.1,187
+"nwpu init, rsscn7",42,96.07,54,95.21,114
+"nwpu init, rsscn7",1337,96.57,174,96.29,200
+"nwpu init, rsscn7",2024,96.21,145,95.36,200
+"aid init, rsscn7",42,95.21,116,94.57,176
+"aid init, rsscn7",1337,95.43,164,95.14,200
+"aid init, rsscn7",2024,95.5,133,94.57,193
+"imagenet init, rsscn7",42,95.79,153,95.71,200
+"imagenet init, rsscn7",1337,95.21,135,94.79,195
+"imagenet init, rsscn7",2024,94.86,167,93.86,200
+"nwpu init, optimal31",42,99.73,2,97.58,62
+"nwpu init, optimal31",1337,99.46,2,98.12,62
+"nwpu init, optimal31",2024,99.19,2,97.58,62
+"aid init, optimal31",42,92.47,111,90.86,171
+"aid init, optimal31",1337,92.74,115,91.13,175
+"aid init, optimal31",2024,92.74,128,91.13,188
+"imagenet init, optimal31",42,93.82,63,92.47,123
+"imagenet init, optimal31",1337,94.62,117,93.55,177
+"imagenet init, optimal31",2024,93.55,134,92.74,194

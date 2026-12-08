@@ -122,7 +122,17 @@ class LiteASPPv2(nn.Module):
 # ─────────────────────────────────────────────────────────────────────────────
 
 def _gem(x, out_hw, p, eps: float = 1e-6):
-    return F.adaptive_avg_pool2d(x.clamp(min=eps).pow(p), out_hw).pow(1.0 / p)
+    # Numerically safe GeM. The textbook form mean(clamp(x,eps)^p)^(1/p) has an
+    # infinite gradient wherever the mean underflows to 0 (d/dy y^(1/p) at 0),
+    # which happens for any all-inactive cell once p grows: eps^p is ~1e-44 at
+    # p = 7.4. With the learnable p drifting to 7.4 during the ImageNet
+    # pretrain, EVERY fine-tune step produced non-finite gradients and the AMP
+    # scaler silently skipped all of them (loss stuck at ln(30)). Computing in
+    # float32, keeping p in [1, 6] and flooring the mean before the root keeps
+    # the forward value identical wherever it was well-defined.
+    pc = p.float().clamp(1.0, 6.0) if torch.is_tensor(p) else min(max(p, 1.0), 6.0)
+    y  = F.adaptive_avg_pool2d(x.float().clamp(min=eps).pow(pc), out_hw)
+    return y.clamp(min=eps ** 6.0).pow(1.0 / pc).to(x.dtype)
 
 
 class CheapTwoScalePool(nn.Module):
@@ -290,6 +300,106 @@ class RTDNetV8(nn.Module):
                 n += 1
         if n:
             print(f'Rep3x3 branches fused ({n} blocks).')
+
+
+class RTDNetV8Plain(RTDNetV8):
+    """exp8's backbone (conv1..conv5 with the RepLEMs) and nothing after it:
+    global average pooling straight into the classifier.
+
+    A diagnostic, not a candidate. Everything RTD-specific after the backbone
+    (ECTB x2, LiteASPPv2, lateral fusion, APH, GeM two-scale pooling) is where
+    both training instabilities showed up -- the GeM p drift that froze an
+    AID fine-tune, and the /16 head that needed tighter clipping. If this
+    learns ImageNet-100 as well as exp8 or better, that stack is not earning
+    its ~1.5 M parameters and is the block to replace.
+    """
+
+    def __init__(self, num_classes=30, base_ch=32, dropout=0.3, **kw):
+        super().__init__(num_classes=num_classes, base_ch=base_ch,
+                         dropout=dropout, **kw)
+        for name in ('ectb1', 'ectb2', 'sppf', 'lateral', 'aph', 'pool'):
+            delattr(self, name)
+        self.fc = nn.Linear(base_ch * 16, num_classes)
+        nn.init.normal_(self.fc.weight, 0, 0.01)
+        nn.init.zeros_(self.fc.bias)
+
+    def forward(self, x):
+        x = self.conv1(x)
+        x = self.conv2(x)
+        x = self.lem1(x)
+        x = self.conv3(x)
+        x = self.lem2(x)
+        x = self.conv4(x)
+        x = self.lem3(x)
+        x = self.conv5(x)
+        return self.fc(self.drop(F.adaptive_avg_pool2d(x, 1).flatten(1)))
+
+
+class RTDNetV8Deep(RTDNetV8):
+    """exp8 with capacity moved from the /32 head into the backbone.
+
+    The ImageNet-100 diagnosis (runs/in100, 60 epochs, one recipe):
+        mnv2 x1.0    2.35 M   81.24
+        exp8         2.81 M   77.18
+        exp8_plain   0.70 M   70.16
+    MobileNetV2 is 4 points ahead with fewer parameters, and it has a plain
+    pooling head -- so a heavy head is not what it takes. exp8 puts 73 % of its
+    parameters after conv5, on a 7x7 map, and has three backbone blocks in
+    total (one RepLEM per stage); MobileNetV2 has seventeen. The hypothesis is
+    that exp8 is too shallow where scene structure lives (/8, /16).
+
+    Change: RepLEM depth 1-2-4 at /4, /8, /16 instead of 1-1-1, paid for by
+    dropping the second ECTB. Every block type is exp8's own, so a gain is
+    attributable to allocation alone.
+    """
+
+    def __init__(self, num_classes=30, base_ch=32, C=16, depths=(1, 2, 4), **kw):
+        super().__init__(num_classes=num_classes, base_ch=base_ch, C=C, **kw)
+        b = base_ch
+        self.lem1 = nn.Sequential(*[RepLEM(b*2, b*2, C=C) for _ in range(depths[0])])
+        self.lem2 = nn.Sequential(*[RepLEM(b*4, b*4, C=C) for _ in range(depths[1])])
+        self.lem3 = nn.Sequential(*[RepLEM(b*8, b*8, C=C) for _ in range(depths[2])])
+        self.ectb2 = nn.Identity()
+        self._init_weights()
+
+
+class MNv2RTDHead(RTDNetV8):
+    """MobileNetV2 x1.0 features with exp8's head stack on top.
+
+    The other half of the diagnosis: does RTD-Net's head (ECTB x2, LiteASPPv2,
+    lateral fusion, APH, GeM two-scale pooling) add anything once the backbone
+    is strong? Compared against plain mnv2 (81.24). If it adds clearly, the
+    head is a contribution worth keeping and the backbone is what to replace;
+    if not, the head is not earning its parameters on any backbone.
+
+    Not size-matched (~4.4 M): it is a diagnostic. 1x1 adapters map
+    MobileNetV2's /16 (96 ch) and /32 (320 ch) outputs to the widths the head
+    expects (b*8, b*16); MobileNetV2's own 1280-ch final conv is dropped.
+    """
+
+    def __init__(self, num_classes=30, base_ch=32, **kw):
+        super().__init__(num_classes=num_classes, base_ch=base_ch, **kw)
+        from torchvision.models import mobilenet_v2
+        feats = mobilenet_v2(weights=None, width_mult=1.0).features
+        for name in ('conv1', 'conv2', 'lem1', 'conv3', 'lem2', 'conv4',
+                     'lem3', 'conv5'):
+            delattr(self, name)
+        b = base_ch
+        self.to16 = feats[:14]       # stride 16, 96 ch
+        self.to32 = feats[14:18]     # stride 32, 320 ch
+        self.adapt16 = ConvBNSiLU(96, b*8, 1)
+        self.adapt32 = ConvBNSiLU(320, b*16, 1)
+        self._init_weights()
+
+    def forward(self, x):
+        f16 = self.to16(x)
+        skip = self.adapt16(f16)
+        x = self.adapt32(self.to32(f16))
+        x = self.ectb1(x)
+        x = self.ectb2(x)
+        x = self.sppf(x)
+        x = self.lateral(skip, x)
+        return self.fc(self.drop(self.pool(self.aph(x))))
 
 
 if __name__ == '__main__':
